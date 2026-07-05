@@ -44,8 +44,9 @@ port = 4190
 # password = "app-password"
 
 [unsubscribe]
-max_per_hour = 10
-max_per_day = 50
+# Local safety guardrails only; these are not provider/external rate limits.
+max_per_hour = 1000000
+max_per_day = 1000000
 safe_senders = ["bank", "security", "2fa", "password"]
 
 [smtp]

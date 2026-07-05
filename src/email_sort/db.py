@@ -161,6 +161,14 @@ def create_email_table(c, table_name: str = EMAIL_TABLE):
     c.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{table_name}_heuristic_processed_at ON {table_name}(heuristic_processed_at)"
     )
+    c.execute(f"""
+        CREATE INDEX IF NOT EXISTS idx_{table_name}_unsubscribe_scan
+        ON {table_name}(date DESC, sender, sender_domain)
+        WHERE sender IS NOT NULL
+          AND sender != ''
+          AND (list_unsubscribe IS NOT NULL OR body_unsubscribe_links IS NOT NULL)
+          AND (dmarc_fail = 0 OR dmarc_arc_override = 1)
+    """)
     c.execute(f"DROP INDEX IF EXISTS idx_{table_name}_classify_queue")
     c.execute(f"""
         CREATE INDEX IF NOT EXISTS idx_{table_name}_classify_queue_v2

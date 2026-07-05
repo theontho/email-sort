@@ -65,8 +65,8 @@ class SieveConfig(BaseModel):
 class UnsubscribeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    max_per_hour: int = 10
-    max_per_day: int = 50
+    max_per_hour: int = 1_000_000
+    max_per_day: int = 1_000_000
     safe_senders: list[str] = Field(default_factory=list)
 
 

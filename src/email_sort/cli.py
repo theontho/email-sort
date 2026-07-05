@@ -195,7 +195,12 @@ def command_unsubscribe(args):
     from email_sort.unsubscribe_agent import process_unsubscribe_list
 
     result = asyncio.run(
-        process_unsubscribe_list(dry_run=not args.execute, execute=args.execute, yes=args.yes)
+        process_unsubscribe_list(
+            dry_run=not args.execute,
+            execute=args.execute,
+            yes=args.yes,
+            include_review=args.include_review,
+        )
     )
     if result.get("dry_run"):
         console.print(
@@ -636,6 +641,11 @@ def build_parser():
     )
     mode.add_argument("--execute", action="store_true", help="Attempt unsubscribe actions")
     unsub.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompts")
+    unsub.add_argument(
+        "--include-review",
+        action="store_true",
+        help="Include mixed/uncertain candidates instead of only marketing-only recommendations",
+    )
     unsub.set_defaults(func=command_unsubscribe)
 
     subparsers.add_parser(

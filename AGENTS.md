@@ -24,6 +24,7 @@ You are not done simply because you made an edit. **You are not done until you h
 
 - **Scale Appropriately:** Testing with mini dummy files is a good start, but you *must* follow up by testing with real data at the actual sizes the program will process.
 - **Context Verification:** Verify that your code works correctly in both **interactive** and **non-interactive** terminal contexts.
+- **Dashboard Changes:** The web dashboard is TypeScript-only; run `npm run ts:dashboard` and restart any running dashboard process before checking browser changes.
 
 ## Script Design & Engineering Standards
 

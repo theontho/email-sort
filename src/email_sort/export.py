@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from email_sort.db import EMAIL_TABLE, get_db
+from email_sort.unsubscribe_agent import unsubscribe_candidates
 
 OUT_DIR = Path("out")
 
@@ -49,67 +50,50 @@ def export_ban_list(path: str = "out/ban_list.csv") -> None:
 
 def export_unsubscribe_list(path: str = "out/unsubscribe_list.csv") -> None:
     OUT_DIR.mkdir(exist_ok=True)
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            f"""
-            SELECT sender,
-                   sender_domain,
-                   COALESCE(
-                       CASE WHEN rule_source = 'manual-correction' THEN rule_category END,
-                       category,
-                       rule_category,
-                       heuristic_category
-                   ) AS category,
-                   MIN(list_unsubscribe) AS list_unsubscribe,
-                   MIN(body_unsubscribe_links) AS body_unsubscribe_links,
-                   MAX(is_digest) AS is_digest,
-                   COUNT(*) AS count
-            FROM {EMAIL_TABLE}
-            WHERE (list_unsubscribe IS NOT NULL OR body_unsubscribe_links IS NOT NULL)
-              AND (COALESCE(
-                       CASE WHEN rule_source = 'manual-correction' THEN rule_category END,
-                       category,
-                       rule_category,
-                       heuristic_category
-                   ) IN ('Promotional','Newsletter','Spam','Social','Tech','Shopping','Health','Automated') OR is_digest = 1)
-            GROUP BY sender, sender_domain, COALESCE(
-                CASE WHEN rule_source = 'manual-correction' THEN rule_category END,
-                category,
-                rule_category,
-                heuristic_category
-            )
-            ORDER BY is_digest DESC, count DESC
-            """
+    candidates = unsubscribe_candidates(include_review=True)
+    with open(path, "w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(
+            [
+                "sender",
+                "sender_domain",
+                "category",
+                "actions",
+                "status",
+                "selected",
+                "reason",
+                "is_digest",
+                "count",
+                "unwanted_count",
+                "protected_count",
+                "spam_folder_count",
+                "non_english_count",
+                "languages",
+                "list_unsubscribe",
+                "body_links",
+            ]
         )
-        with open(path, "w", newline="") as file:
-            writer = csv.writer(file)
+        for row in candidates:
             writer.writerow(
                 [
-                    "sender",
-                    "sender_domain",
-                    "category",
-                    "is_digest",
-                    "count",
-                    "list_unsubscribe",
-                    "body_links",
+                    row["sender"],
+                    row["sender_domain"],
+                    row["category"],
+                    row["actions"],
+                    row["status"],
+                    int(bool(row["selected"])),
+                    row["reason"],
+                    row["is_digest"],
+                    row["message_count"],
+                    row["unwanted_count"],
+                    row["protected_count"],
+                    row["spam_folder_count"],
+                    row["non_english_count"],
+                    row["languages"],
+                    row["list_unsubscribe"],
+                    row["body_unsubscribe_links"],
                 ]
             )
-            for row in cursor.fetchall():
-                writer.writerow(
-                    [
-                        row["sender"],
-                        row["sender_domain"],
-                        row["category"],
-                        row["is_digest"],
-                        row["count"],
-                        row["list_unsubscribe"],
-                        row["body_unsubscribe_links"],
-                    ]
-                )
-    finally:
-        conn.close()
     print(f"Wrote {path}")
 
 

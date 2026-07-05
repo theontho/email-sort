@@ -14,6 +14,7 @@ htmlcov/
 
 # Virtual environments
 .venv
+node_modules/
 
 # Local Data and Models
 data/
