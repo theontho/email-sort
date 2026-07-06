@@ -53,10 +53,52 @@ def test_missing_message_id_gets_stable_provider_id():
     assert record["source"] == "custom-source"
 
 
+def test_fastmail_new_only_query_uses_received_after_filter(monkeypatch):
+    from email_sort import ingest_fastmail
+
+    seen_payloads = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "methodResponses": [
+                    [
+                        "Email/query",
+                        {
+                            "ids": ["message-1"],
+                            "total": 1,
+                        },
+                        "0",
+                    ]
+                ]
+            }
+
+    def fake_post(api_url, headers, json, timeout):
+        seen_payloads.append(json)
+        return Response()
+
+    monkeypatch.setattr(ingest_fastmail.requests, "post", fake_post)
+
+    assert ingest_fastmail._fetch_all_email_ids(
+        "https://api.example.test/jmap",
+        {"Authorization": "Bearer token"},
+        "acct",
+        "2026-07-05T12:00:00Z",
+    ) == ["message-1"]
+
+    query_args = seen_payloads[0]["methodCalls"][0][1]
+    assert query_args["filter"] == {"after": "2026-07-05T12:00:00Z"}
+
+
 def test_unsafe_unsubscribe_urls_are_blocked():
     assert _is_safe_url("http://example.com/unsubscribe")[0] is False
     assert _is_safe_url("https://127.0.0.1/unsubscribe")[0] is False
     assert _is_safe_url("https://localhost/unsubscribe")[0] is False
+    assert _is_safe_url("https://224.0.0.1/unsubscribe")[0] is False
+    assert _is_safe_url("https://[ff02::1]/unsubscribe")[0] is False
 
 
 def test_heuristic_fields_do_not_fill_llm_fields(sqlite_conn):
@@ -860,7 +902,7 @@ def test_unsubscribe_candidates_keep_all_group_rfc8058_targets(sqlite_conn, monk
     ]
 
 
-def test_process_candidate_posts_all_group_rfc8058_targets(sqlite_conn, monkeypatch):
+def test_process_candidate_stops_after_first_group_rfc8058_success(sqlite_conn, monkeypatch):
     from email_sort.unsubscribe_agent import process_candidate
 
     calls = []
@@ -904,10 +946,7 @@ def test_process_candidate_posts_all_group_rfc8058_targets(sqlite_conn, monkeypa
         )
     )
 
-    assert calls == [
-        "https://example.com/list-a/unsub",
-        "https://example.com/list-b/unsub",
-    ]
+    assert calls == ["https://example.com/list-a/unsub"]
     assert result["status"] == "success"
     assert result["method"] == "rfc8058_post"
     assert result["urls"] == calls
@@ -915,13 +954,22 @@ def test_process_candidate_posts_all_group_rfc8058_targets(sqlite_conn, monkeypa
 
 def test_browser_text_helpers_avoid_resubscribe_and_detect_success():
     from email_sort.unsubscribe_agent import (
+        _browser_launch_error_message,
         _has_unsubscribe_success_text,
         _is_unsubscribe_click_text,
     )
 
     assert _is_unsubscribe_click_text("Confirm & Unsubscribe") is True
+    assert _is_unsubscribe_click_text("Yes, unsubscribe me") is True
+    assert _is_unsubscribe_click_text("Stop receiving these emails") is True
     assert _is_unsubscribe_click_text("Undo and Resubscribe") is False
+    assert _is_unsubscribe_click_text("Keep me subscribed") is False
     assert _has_unsubscribe_success_text("You've unsubscribed successfully.") is True
+    assert _has_unsubscribe_success_text("You have been removed from our mailing list.") is True
+    assert _has_unsubscribe_success_text("Your preferences have been updated.") is True
+    assert "playwright install chromium" in _browser_launch_error_message(
+        [("bundled Chromium", "Executable doesn't exist")]
+    )
 
 
 def test_process_candidate_reuses_cached_action(sqlite_conn, monkeypatch):

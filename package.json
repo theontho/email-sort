@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "ts:dashboard": "tsx src-ts/unsubscribe-dashboard.ts",
+    "ts:unsubscribe": "tsx src-ts/unsubscribe-agent.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -12,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from email.message import EmailMessage
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -21,18 +21,58 @@ from email_sort.config import get_config_dir, get_section_setting
 from email_sort.db import EMAIL_TABLE, get_db
 
 PROOF_DIR = get_config_dir() / "unsubscribe_proofs"
-CLICK_TEXT = ("confirm unsubscribe", "confirm & unsubscribe", "unsubscribe", "opt out", "remove")
-NEGATIVE_CLICK_TEXT = ("undo", "resubscribe", "cancel")
+MAX_ACTION_URLS_PER_METHOD = 3
+CLICK_TEXT = (
+    "confirm unsubscribe",
+    "confirm & unsubscribe",
+    "unsubscribe",
+    "unsubscribe me",
+    "yes, unsubscribe",
+    "opt out",
+    "opt-out",
+    "remove",
+    "remove me",
+    "stop emails",
+    "stop receiving",
+)
+NEGATIVE_CLICK_TEXT = (
+    "undo",
+    "resubscribe",
+    "keep me subscribed",
+    "stay subscribed",
+    "cancel",
+    "never mind",
+)
 SUCCESS_TEXT = (
     "you've unsubscribed",
     "you have unsubscribed",
+    "you have been unsubscribed",
     "unsubscribed successfully",
     "successfully unsubscribed",
     "you are unsubscribed",
+    "you are now unsubscribed",
+    "removed from our mailing list",
+    "removed from this mailing list",
+    "you have been removed",
+    "you'll no longer receive",
+    "you will no longer receive",
+    "you won't receive",
+    "no longer receive these emails",
+    "you are opted out",
+    "you have opted out",
+    "successfully opted out",
+    "preferences updated",
+    "preferences have been updated",
 )
 ALLOWED_SCHEMES = {"https"}
 FOCUS_RESTORE_TIMEOUT_SECONDS = 2
 OSASCRIPT = "/usr/bin/osascript"
+BROWSER_LAUNCH_ARGS = ["--no-first-run", "--no-default-browser-check"]
+BROWSER_GOTO_TIMEOUT_MS = 45000
+BROWSER_IDLE_TIMEOUT_MS = 8000
+BROWSER_BODY_TIMEOUT_MS = 5000
+BROWSER_CLICK_TIMEOUT_MS = 5000
+BROWSER_CONTROL_SCAN_LIMIT = 100
 UNWANTED_CATEGORIES = {"Promotional", "Newsletter", "Spam"}
 UNWANTED_ACTIONS = {"Promotional", "Newsletter"}
 REVIEW_CATEGORIES = {"Social", "Shopping", "Tech", "Health", "Automated"}
@@ -343,6 +383,10 @@ def _unique(values) -> list[str]:
     return unique
 
 
+def _representative_urls(values) -> list[str]:
+    return _unique(values)[:MAX_ACTION_URLS_PER_METHOD]
+
+
 def _dedupe_attempts(attempts: list[tuple[str, str]]) -> list[tuple[str, str]]:
     seen = set()
     deduped = []
@@ -407,21 +451,25 @@ def _restore_focus(app_name: str | None) -> None:
 
 
 def _is_safe_url(url: str) -> tuple[bool, str | None]:
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError as exc:
+        return False, f"invalid URL: {exc}"
     if parsed.scheme.lower() not in ALLOWED_SCHEMES:
         return False, "only https URLs are allowed"
-    if not parsed.hostname:
+    if not hostname:
         return False, "missing hostname"
     try:
-        addresses = socket.getaddrinfo(parsed.hostname, None)
+        addresses = socket.getaddrinfo(hostname, None)
     except socket.gaierror as exc:
         return False, f"DNS lookup failed: {exc}"
     for family, _, _, _, sockaddr in addresses:
         if family not in {socket.AF_INET, socket.AF_INET6}:
             continue
         ip = ipaddress.ip_address(sockaddr[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return False, f"blocked private or reserved address {ip}"
+        if not ip.is_global or ip.is_multicast:
+            return False, f"blocked non-global address {ip}"
     return True, None
 
 
@@ -465,12 +513,51 @@ def _log(sender, url, method, status, screenshot_path=None, error_message=None) 
 
 def _request_with_backoff(method: str, url: str, **kwargs) -> requests.Response:
     last_error: Exception | None = None
+    kwargs.pop("allow_redirects", None)
     for attempt in range(4):
         try:
-            response = requests.request(method, url, timeout=20, **kwargs)
-            safe, reason = _is_safe_url(response.url)
-            if not safe:
-                raise RuntimeError(f"unsafe redirect target: {reason}")
+            current_method = method
+            current_url = url
+            current_kwargs = dict(kwargs)
+            response = None
+            for _ in range(10):
+                response = requests.request(
+                    current_method,
+                    current_url,
+                    timeout=20,
+                    allow_redirects=False,
+                    **current_kwargs,
+                )
+                if not response.is_redirect:
+                    break
+                location = response.headers.get("Location")
+                if not location:
+                    break
+                current_url = urljoin(current_url, location)
+                safe, reason = _is_safe_url(current_url)
+                if not safe:
+                    raise RuntimeError(f"unsafe redirect target: {reason}")
+                if response.status_code == 303 or (
+                    response.status_code in {301, 302}
+                    and current_method.upper() not in {"GET", "HEAD"}
+                ):
+                    current_method = "GET"
+                    current_kwargs = {
+                        key: value
+                        for key, value in current_kwargs.items()
+                        if key not in {"data", "json"}
+                    }
+                    headers = dict(current_kwargs.get("headers") or {})
+                    headers.pop("Content-Type", None)
+                    headers.pop("content-type", None)
+                    if headers:
+                        current_kwargs["headers"] = headers
+                    else:
+                        current_kwargs.pop("headers", None)
+            else:
+                raise RuntimeError("too many redirects")
+            if response is None:
+                raise RuntimeError("request failed before receiving a response")
             if response.status_code not in {429, 500, 502, 503, 504}:
                 return response
             last_error = RuntimeError(f"HTTP {response.status_code}")
@@ -513,23 +600,124 @@ def _mailto(mailto: str) -> tuple[bool, str | None]:
     smtp_password = get_section_setting("smtp", "password")
     if not smtp_host or not smtp_username or not smtp_password:
         return False, "mailto fallback requires [smtp] host, username, password"
-    parsed = urlparse(mailto)
-    recipient = unquote(parsed.path)
-    query = parse_qs(parsed.query)
-    message = EmailMessage()
-    message["From"] = smtp_username
-    message["To"] = recipient
-    message["Subject"] = query.get("subject", ["Unsubscribe"])[0]
-    message.set_content(
-        query.get("body", ["Please unsubscribe this address from future mailings."])[0]
-    )
     try:
-        with smtplib.SMTP_SSL(smtp_host, int(get_section_setting("smtp", "port", 465))) as smtp:
+        parsed = urlparse(mailto)
+        recipient = unquote(parsed.path)
+        query = parse_qs(parsed.query)
+        message = EmailMessage()
+        message["From"] = smtp_username
+        message["To"] = recipient
+        message["Subject"] = query.get("subject", ["Unsubscribe"])[0]
+        message.set_content(
+            query.get("body", ["Please unsubscribe this address from future mailings."])[0]
+        )
+        with smtplib.SMTP_SSL(
+            smtp_host,
+            int(get_section_setting("smtp", "port", 465)),
+            timeout=20,
+        ) as smtp:
             smtp.login(smtp_username, smtp_password)
             smtp.send_message(message)
         return True, None
     except Exception as exc:
         return False, str(exc)
+
+
+def _browser_launch_error_message(errors: list[tuple[str, str]]) -> str:
+    details = "; ".join(f"{label}: {message.splitlines()[0]}" for label, message in errors)
+    install_hint = (
+        "Playwright browser executable unavailable; install it with "
+        "`uv run playwright install chromium` or install Google Chrome."
+    )
+    return f"{install_hint} Tried bundled Chromium and installed browser channels. {details}"
+
+
+async def _launch_browser(playwright, headless: bool, slow_mo_ms: int):
+    base_options = {
+        "headless": headless,
+        "slow_mo": slow_mo_ms,
+        "args": BROWSER_LAUNCH_ARGS,
+    }
+    launch_attempts = [
+        ("bundled Chromium", {}),
+        ("installed Chrome", {"channel": "chrome"}),
+        ("installed Microsoft Edge", {"channel": "msedge"}),
+    ]
+    errors: list[tuple[str, str]] = []
+    for label, extra_options in launch_attempts:
+        try:
+            return await playwright.chromium.launch(**base_options, **extra_options)
+        except Exception as exc:
+            errors.append((label, str(exc)))
+    raise RuntimeError(_browser_launch_error_message(errors))
+
+
+async def _safe_page_text(page) -> str:
+    try:
+        return await page.locator("body").inner_text(timeout=BROWSER_BODY_TIMEOUT_MS)
+    except Exception:
+        return ""
+
+
+async def _control_text(element) -> str:
+    pieces = []
+    for attribute in ("value", "aria-label", "title", "alt"):
+        try:
+            value = await element.get_attribute(attribute)
+        except Exception:
+            value = None
+        if value:
+            pieces.append(value)
+    try:
+        text = await element.inner_text(timeout=1000)
+    except Exception:
+        text = ""
+    if text:
+        pieces.append(text)
+    return " ".join(pieces)
+
+
+async def _click_element_if_ready(element) -> bool:
+    try:
+        if not await element.is_visible():
+            return False
+        if not await element.is_enabled():
+            return False
+        await element.click(timeout=BROWSER_CLICK_TIMEOUT_MS)
+        return True
+    except Exception:
+        return False
+
+
+async def _click_first_unsubscribe_control(page) -> bool:
+    selectors = ("button", "input[type=submit]", "input[type=button]", "a", "[role=button]")
+    scanned = 0
+    for selector in selectors:
+        for element in await page.query_selector_all(selector):
+            scanned += 1
+            if scanned > BROWSER_CONTROL_SCAN_LIMIT:
+                return False
+            if not _is_unsubscribe_click_text(await _control_text(element)):
+                continue
+            if await _click_element_if_ready(element):
+                return True
+
+    for form in await page.query_selector_all("form"):
+        try:
+            form_text = await form.inner_text(timeout=1000)
+        except Exception:
+            form_text = ""
+        if not _is_unsubscribe_click_text(form_text):
+            continue
+        for element in await form.query_selector_all(
+            "button, input[type=submit], input[type=button]"
+        ):
+            text = await _control_text(element)
+            if text and any(term in text.lower() for term in NEGATIVE_CLICK_TEXT):
+                continue
+            if await _click_element_if_ready(element):
+                return True
+    return False
 
 
 async def browser_unsubscribe(
@@ -550,62 +738,69 @@ async def browser_unsubscribe(
     safe_domain = re.sub(r"[^A-Za-z0-9_.-]", "_", sender_domain or "unknown")
     screenshot_path = PROOF_DIR / f"{safe_domain}_{int(time.time())}.png"
     browser = None
+    context = None
     frontmost_app = _frontmost_app_name() if not headless else None
     try:
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(
-                headless=headless,
-                slow_mo=slow_mo_ms,
-                args=["--no-first-run", "--no-default-browser-check"],
-            )
+            browser = await _launch_browser(playwright, headless, slow_mo_ms)
             _restore_focus(frontmost_app)
-            page = await browser.new_page()
-            await page.goto(url, wait_until="networkidle", timeout=45000)
+            context = await browser.new_context(service_workers="block")
+
+            async def route_safe_requests(route):
+                safe_request, _ = _is_safe_url(route.request.url)
+                if not safe_request:
+                    await route.abort("blockedbyclient")
+                    return
+                await route.continue_()
+
+            await context.route("**/*", route_safe_requests)
+            page = await context.new_page()
+
+            def close_popup(popup):
+                if popup == page or popup.is_closed():
+                    return
+                asyncio.create_task(popup.close())
+
+            context.on("page", close_popup)
+            await page.goto(url, wait_until="domcontentloaded", timeout=BROWSER_GOTO_TIMEOUT_MS)
+            safe, reason = _is_safe_url(page.url)
+            if not safe:
+                return False, f"unsafe redirect target: {reason}", None
             _restore_focus(frontmost_app)
-            body_text = await page.locator("body").inner_text(timeout=5000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=BROWSER_IDLE_TIMEOUT_MS)
+            except Exception:
+                pass
+            body_text = await _safe_page_text(page)
             if _has_unsubscribe_success_text(body_text):
                 await page.screenshot(path=str(screenshot_path), full_page=True)
                 return True, "already showed unsubscribe success", str(screenshot_path)
             clicked = False
             for _ in range(2):
-                target = None
-                for selector in ("button", "input[type=submit]", "a"):
-                    elements = await page.query_selector_all(selector)
-                    for element in elements:
-                        text = (
-                            await element.inner_text()
-                            if selector != "input[type=submit]"
-                            else await element.get_attribute("value")
-                        ) or ""
-                        if _is_unsubscribe_click_text(text):
-                            target = element
-                            break
-                    if target:
-                        break
-                if not target:
-                    forms = await page.query_selector_all("form button, form input[type=submit]")
-                    target = forms[0] if forms else None
-                if not target:
+                if not await _click_first_unsubscribe_control(page):
                     break
-                await target.click()
                 _restore_focus(frontmost_app)
                 clicked = True
                 try:
-                    await page.wait_for_load_state("networkidle", timeout=30000)
+                    await page.wait_for_load_state("networkidle", timeout=BROWSER_IDLE_TIMEOUT_MS)
                 except Exception:
                     pass
-                try:
-                    body_text = await page.locator("body").inner_text(timeout=5000)
-                    if _has_unsubscribe_success_text(body_text):
-                        await page.screenshot(path=str(screenshot_path), full_page=True)
-                        return True, "unsubscribe success text found", str(screenshot_path)
-                except Exception:
-                    pass
+                body_text = await _safe_page_text(page)
+                if _has_unsubscribe_success_text(body_text):
+                    await page.screenshot(path=str(screenshot_path), full_page=True)
+                    return True, "unsubscribe success text found", str(screenshot_path)
             await page.screenshot(path=str(screenshot_path), full_page=True)
-        return clicked, None if clicked else "no confirmation element found", str(screenshot_path)
+        if clicked:
+            return True, "clicked unsubscribe control; success text not found", str(screenshot_path)
+        return False, "no confirmation element found", str(screenshot_path)
     except Exception as exc:
         return False, str(exc), None
     finally:
+        if context is not None:
+            try:
+                await context.close()
+            except Exception:
+                pass
         if browser is not None:
             try:
                 await browser.close()
@@ -791,17 +986,18 @@ async def process_candidate(
             body_urls = json.loads(candidate["body_unsubscribe_links"])
         except TypeError, json.JSONDecodeError:
             body_urls = []
-    attempts: list[tuple[str, str]] = []
-    attempts.extend(("rfc8058_post", url) for url in _unique(rfc8058_urls))
-    attempts.extend(("http_get", url) for url in _unique(http_urls))
+    rfc8058_urls = _unique(rfc8058_urls)
+    http_urls = _unique(http_urls)
     browser_urls = _unique([*http_urls, *(url for url in body_urls if str(url).startswith("http"))])
-    attempts.extend(("browser_agent", url) for url in browser_urls)
-    attempts.extend(("mailto", mailto) for mailto in _unique(mailtos))
+    mailtos = _unique(mailtos)
+    attempts: list[tuple[str, str]] = []
+    attempts.extend(("rfc8058_post", url) for url in _representative_urls(rfc8058_urls))
+    attempts.extend(("http_get", url) for url in _representative_urls(http_urls))
+    attempts.extend(("browser_agent", url) for url in _representative_urls(browser_urls))
+    attempts.extend(("mailto", mailto) for mailto in _representative_urls(mailtos))
     attempts = _dedupe_attempts(attempts)
 
     errors = []
-    rfc8058_total = len(_unique(rfc8058_urls))
-    rfc8058_successes = []
     attempt_results = []
     for method, url in attempts:
         cache_key = (method, url)
@@ -820,14 +1016,12 @@ async def process_candidate(
             )
             if method == "rfc8058_post":
                 if success:
-                    rfc8058_successes.append(url)
-                if len(rfc8058_successes) == rfc8058_total:
                     return {
                         "sender": sender,
                         "status": "success",
                         "method": "rfc8058_post",
                         "url": url,
-                        "urls": rfc8058_successes,
+                        "urls": [url],
                         "attempts": attempt_results,
                         "cached": True,
                     }
@@ -887,14 +1081,12 @@ async def process_candidate(
         )
         if method == "rfc8058_post":
             if success:
-                rfc8058_successes.append(url)
-            if len(rfc8058_successes) == rfc8058_total:
                 return {
                     "sender": sender,
                     "status": "success",
                     "method": "rfc8058_post",
                     "url": url,
-                    "urls": rfc8058_successes,
+                    "urls": [url],
                     "attempts": attempt_results,
                 }
             errors.append(f"{method} {url}: {message}")

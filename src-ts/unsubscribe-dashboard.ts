@@ -1,20 +1,25 @@
 import { DatabaseSync } from "node:sqlite";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, platform } from "node:os";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { spawnSync } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
-import { chromium, type Browser } from "playwright";
+import {
+  applyRequestHistory,
+  processCandidate as processAgentCandidate,
+  recordKeep,
+  recordRequest,
+  unsubscribeCandidates as scanAgentCandidates,
+} from "./unsubscribe-agent.js";
 
 const EMAIL_TABLE = "emails";
 const SCAN_ROW_LIMIT = 2500;
 const SCAN_CANDIDATE_LIMIT = 250;
 const HOST = process.env.EMAIL_SORT_TS_HOST ?? "127.0.0.1";
 const PORT = Number(process.env.EMAIL_SORT_TS_PORT ?? "8766");
+const CSRF_TOKEN = randomBytes(32).toString("base64url");
 const FAVICON_SVG =
   "data:image/svg+xml," +
   "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E" +
@@ -23,44 +28,9 @@ const FAVICON_SVG =
   "%3Cpath d='M12 20l20 15 20-15' fill='none' stroke='%23e6edf3' stroke-width='5' stroke-linejoin='round'/%3E" +
   "%3Ccircle cx='49' cy='17' r='8' fill='%23ff7b72'/%3E" +
   "%3C/svg%3E";
-const LOCAL_MAX_PER_HOUR = 1_000_000;
-const LOCAL_MAX_PER_DAY = 1_000_000;
+const DASHBOARD_FRONTEND_ITERATION = 1;
 const SCAN_CACHE_VERSION = 2;
-const CLICK_TEXT = ["confirm unsubscribe", "confirm & unsubscribe", "unsubscribe", "opt out", "remove"];
-const NEGATIVE_CLICK_TEXT = ["undo", "resubscribe", "cancel"];
-const SUCCESS_TEXT = [
-  "you've unsubscribed",
-  "you have unsubscribed",
-  "unsubscribed successfully",
-  "successfully unsubscribed",
-  "you are unsubscribed",
-];
-const PROTECTED_CATEGORIES = new Set([
-  "Security",
-  "Shipping",
-  "Finance",
-  "Work",
-  "Personal",
-  "Travel",
-  "Home",
-]);
-const PROTECTED_ACTIONS = new Set(["Authentication", "Mandatory", "Personal"]);
-const UNWANTED_CATEGORIES = new Set(["Promotional", "Newsletter", "Spam"]);
-const UNWANTED_ACTIONS = new Set(["Promotional", "Newsletter"]);
-const REVIEW_CATEGORIES = new Set(["Social", "Shopping", "Tech", "Health", "Automated"]);
-const TRANSACTIONAL_PATTERNS = [
-  /\b(order|purchase|shipment|delivery|delivered|tracking|return|refund)\b/i,
-  /\b(receipt|invoice|statement|payment|billing|charged|transaction)\b/i,
-  /\b(password|verification|security|login|sign[- ]?in|two[- ]?factor|2fa|mfa)\b/i,
-  /\b(reservation|appointment|ticket|subscription renewal|account update)\b/i,
-];
-const MARKETING_PATTERNS = [
-  /\b(sale|deal|discount|promo|promotion|coupon|offer|save)\b/i,
-  /\b(new arrivals|recommended for you|shop now|limited time)\b/i,
-  /\b(newsletter|digest|roundup|unsubscribe|opt out)\b/i,
-];
-const SPAM_FOLDER_PATTERNS = [/\bspam\b/i, /\bjunk\b/i, /\bbulk[ _-]?mail\b/i, /\$junk/i, /\$spam/i];
-const DEFAULT_SAFE_SENDERS = ["bank", "security", "2fa", "password"];
+const REASON_PREVIEW_LENGTH = 180;
 
 type EmailRow = {
   id: number;
@@ -182,6 +152,16 @@ type ExecuteState = {
   error: string | null;
 };
 
+type PullState = {
+  state: "idle" | "running" | "complete" | "error";
+  provider: "fastmail" | null;
+  message: string;
+  logs: string[];
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+};
+
 let scanState: ScanState = {
   state: "idle",
   phase: "idle",
@@ -203,9 +183,19 @@ let executeState: ExecuteState = {
   current_key: null,
   error: null,
 };
+let pullState: PullState = {
+  state: "idle",
+  provider: null,
+  message: "No email pull running",
+  logs: [],
+  started_at: null,
+  finished_at: null,
+  error: null,
+};
 let executeOptions = { browserHeadless: false };
 let scanRunning = false;
 let executeRunning = false;
+let pullProcess: ChildProcessWithoutNullStreams | null = null;
 
 function defaultConfigDir(): string {
   if (process.platform === "win32") return join(process.env.APPDATA ?? homedir(), "email-sort");
@@ -229,31 +219,6 @@ function readTomlString(path: string, key: string): string | null {
   }
 }
 
-function readTomlSectionString(path: string, section: string, key: string): string | null {
-  try {
-    const text = readFileSync(path, "utf8");
-    const sectionMatch = text.match(new RegExp(`\\[${section}\\]([\\s\\S]*?)(?:\\n\\[|$)`));
-    const sectionText = sectionMatch?.[1] ?? "";
-    const match = sectionText.match(new RegExp(`^\\s*${key}\\s*=\\s*["']([^"']+)["']`, "m"));
-    return match?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function readTomlSectionArray(path: string, section: string, key: string): string[] {
-  try {
-    const text = readFileSync(path, "utf8");
-    const sectionMatch = text.match(new RegExp(`\\[${section}\\]([\\s\\S]*?)(?:\\n\\[|$)`));
-    const sectionText = sectionMatch?.[1] ?? "";
-    const match = sectionText.match(new RegExp(`^\\s*${key}\\s*=\\s*\\[([^\\]]*)\\]`, "m"));
-    if (!match) return [];
-    return [...match[1].matchAll(/["']([^"']+)["']/g)].map((item) => item[1]);
-  } catch {
-    return [];
-  }
-}
-
 function dbPath(): string {
   if (process.env.EMAIL_SORT_DB) return resolve(process.env.EMAIL_SORT_DB);
   const activeConfigPath = configPath();
@@ -268,16 +233,6 @@ function configDir(): string {
 
 function scanCachePath(): string {
   return join(configDir(), "unsubscribe_dashboard_scan_cache_ts.json");
-}
-
-function safeSenderPatterns(): string[] {
-  const configured = readTomlSectionArray(configPath(), "unsubscribe", "safe_senders");
-  return configured.length ? configured : DEFAULT_SAFE_SENDERS;
-}
-
-function safeSender(sender: string): boolean {
-  const lower = sender.toLowerCase();
-  return safeSenderPatterns().some((pattern) => lower.includes(pattern.toLowerCase()));
 }
 
 function openDb(): DatabaseSync {
@@ -363,63 +318,14 @@ function ensureTables(db: DatabaseSync): void {
   `);
 }
 
-function latestRequests(db: DatabaseSync): Map<string, RequestRow> {
-  const rows = db
-    .prepare(
-      `
-      SELECT r.*
-      FROM unsubscribe_requests r
-      JOIN (
-        SELECT candidate_key, MAX(id) AS id
-        FROM unsubscribe_requests
-        GROUP BY candidate_key
-      ) latest ON latest.candidate_key = r.candidate_key AND latest.id = r.id
-      `,
-    )
-    .all() as RequestRow[];
-  return new Map(rows.map((row) => [row.candidate_key, row]));
-}
-
-function recordRequest(candidate: Candidate, result: ExecuteResult, logs: string[]): void {
-  if (result.status === "rate_limited") return;
-  const db = openDb();
-  try {
-    db.prepare(
-      `
-      INSERT INTO unsubscribe_requests (
-        candidate_key, sender, sender_domain, status, method, url,
-        error_message, logs, result_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      `,
-    ).run(
-      candidate.key,
-      candidate.sender,
-      candidate.sender_domain,
-      result.status,
-      result.method ?? null,
-      result.url ?? null,
-      result.error ?? null,
-      JSON.stringify(logs),
-      JSON.stringify(result),
-    );
-  } finally {
-    db.close();
-  }
-}
-
 function keepCandidates(keys: Set<string>): object {
   const map = candidateMap();
   const kept: string[] = [];
   for (const key of keys) {
     const candidate = map.get(key);
     if (!candidate) continue;
-    recordRequest(
+    recordKeep(
       candidate,
-      {
-        sender: candidate.sender,
-        status: "kept",
-        method: "keep",
-      },
       [`Marked ${candidate.sender} as keep; do not unsubscribe.`],
     );
     kept.push(key);
@@ -432,239 +338,15 @@ function keepCandidates(keys: Set<string>): object {
   return { kept: kept.length, keys: kept };
 }
 
-function extractUrls(listUnsubscribe: string | null | undefined): { httpUrls: string[]; mailtos: string[] } {
-  if (!listUnsubscribe) return { httpUrls: [], mailtos: [] };
-  const rawParts = listUnsubscribe.match(/<[^>]+>|[^,\s]+/g) ?? [];
-  const httpUrls: string[] = [];
-  const mailtos: string[] = [];
-  for (const part of rawParts) {
-    const value = part.trim().replace(/^</, "").replace(/>$/, "");
-    if (value.startsWith("https://")) httpUrls.push(value);
-    if (value.startsWith("mailto:")) mailtos.push(value);
-  }
-  return { httpUrls: unique(httpUrls), mailtos: unique(mailtos) };
-}
-
-function unique(values: Iterable<unknown>): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const value of values) {
-    const normalized = String(value ?? "").trim();
-    if (!normalized || seen.has(normalized)) continue;
-    seen.add(normalized);
-    out.push(normalized);
-  }
-  return out;
-}
-
-function candidateKey(sender: string, senderDomain: string | null | undefined): string {
-  return `${sender.toLowerCase()}|${(senderDomain ?? "").toLowerCase()}`;
-}
-
-function effectiveCategory(row: EmailRow): string {
-  return row.category ?? row.heuristic_category ?? "";
-}
-
-function effectiveAction(row: EmailRow): string {
-  return row.action ?? row.heuristic_action ?? "";
-}
-
-function textMatchesAny(text: string, patterns: RegExp[]): boolean {
-  return patterns.some((pattern) => pattern.test(text));
-}
-
-function messageLanguage(row: EmailRow): string {
-  return (row.language ?? "").trim().toLowerCase();
-}
-
-function messageInSpamFolder(row: EmailRow): boolean {
-  const labels = `${row.provider_id ?? ""}\n${row.mailbox_ids ?? ""}\n${row.keywords ?? ""}`;
-  return textMatchesAny(labels, SPAM_FOLDER_PATTERNS);
-}
-
-function messageUnsubscribeSignal(row: EmailRow): boolean {
-  return Boolean(row.list_unsubscribe || row.body_unsubscribe_links);
-}
-
-function messageProtected(row: EmailRow): boolean {
-  const category = effectiveCategory(row);
-  const action = effectiveAction(row);
-  const text = `${row.subject ?? ""}\n${row.snippet ?? ""}`;
-  if (PROTECTED_ACTIONS.has(action) || category === "Security" || category === "Shipping") return true;
-  if (PROTECTED_CATEGORIES.has(category) && !UNWANTED_ACTIONS.has(action)) return true;
-  return textMatchesAny(text, TRANSACTIONAL_PATTERNS);
-}
-
-function messageUnwanted(row: EmailRow): boolean {
-  const category = effectiveCategory(row);
-  const action = effectiveAction(row);
-  const text = `${row.subject ?? ""}\n${row.snippet ?? ""}`;
-  if (UNWANTED_ACTIONS.has(action) || UNWANTED_CATEGORIES.has(category)) return true;
-  if (row.is_digest && messageUnsubscribeSignal(row)) return true;
-  return REVIEW_CATEGORIES.has(category) && textMatchesAny(text, MARKETING_PATTERNS);
-}
-
-function recommendation(rows: EmailRow[]): { status: string; selected: boolean; reason: string } {
-  const total = rows.length;
-  const unwanted = rows.filter(messageUnwanted).length;
-  const protectedCount = rows.filter(messageProtected).length;
-  const spamFolder = rows.filter(messageInSpamFolder).length;
-  const nonEnglish = rows.filter((row) => !["", "en"].includes(messageLanguage(row))).length;
-  const linked = rows.filter(messageUnsubscribeSignal).length;
-  const unwantedRatio = total ? unwanted / total : 0;
-  const linkRatio = total ? linked / total : 0;
-  if (nonEnglish) return { status: "non-english", selected: false, reason: `${nonEnglish}/${total} message(s) are not English; handle separately` };
-  if (spamFolder) return { status: "spam-folder", selected: false, reason: `${spamFolder}/${total} message(s) are already caught by spam/junk filters` };
-  if (protectedCount) return { status: "review", selected: false, reason: `mixed sender: ${protectedCount} transactional/account-like message(s) found` };
-  if (!unwanted) return { status: "review", selected: false, reason: "unsubscribe link found but messages are not clearly marketing" };
-  if (unwantedRatio >= 0.8 && linkRatio >= 0.5) return { status: "recommended", selected: false, reason: `${unwanted}/${total} recent messages look promotional` };
-  if (unwantedRatio >= 0.5) return { status: "review", selected: false, reason: `${unwanted}/${total} messages look promotional; review first` };
-  return { status: "review", selected: false, reason: "insufficient marketing-only evidence" };
-}
-
-function applyRequest(candidate: Candidate, request: RequestRow | undefined): Candidate {
-  candidate.status = candidate.base_status;
-  candidate.selected = candidate.base_selected;
-  candidate.reason = candidate.base_reason;
-  candidate.unsubscribe_request = request;
-  if (!request) return candidate;
-  candidate.selected = false;
-  if (request.status === "success") {
-    candidate.status = "unsubscribed";
-    candidate.reason = `unsubscribe already succeeded via ${request.method ?? "unknown"}`;
-  } else if (request.status === "kept") {
-    candidate.status = "kept";
-    candidate.reason = "marked keep; do not unsubscribe";
-  } else {
-    candidate.status = "attempted-failed";
-    candidate.reason = request.error_message ?? "unsubscribe was already attempted";
-  }
-  return candidate;
-}
-
-function applyRequestHistory(candidates: Candidate[]): Candidate[] {
-  const db = openDb();
-  try {
-    const history = latestRequests(db);
-    for (const candidate of candidates) applyRequest(candidate, history.get(candidate.key));
-    return candidates;
-  } finally {
-    db.close();
-  }
-}
-
-function parseBodyUrls(value: string | null): string[] {
-  if (!value) return [];
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) ? unique(parsed) : [];
-  } catch {
-    return [];
-  }
-}
-
 function scanCandidates(): Candidate[] {
-  const db = openDb();
-  try {
-    const history = latestRequests(db);
-    const rows = db
-      .prepare(
-        `
-        SELECT id, source, provider_id, message_id, sender, sender_domain, subject, date, snippet,
-               summary, list_unsubscribe, list_unsubscribe_post, body_unsubscribe_links,
-               COALESCE(
-                 CASE WHEN rule_source = 'manual-correction' THEN rule_category END,
-                 category, rule_category, heuristic_category
-               ) AS category,
-               COALESCE(
-                 CASE WHEN rule_source = 'manual-correction' THEN rule_action END,
-                 action, rule_action, heuristic_action
-               ) AS action,
-               rule_source, heuristic_category, heuristic_action, is_digest,
-               language, mailbox_ids, keywords
-        FROM ${EMAIL_TABLE}
-        WHERE sender IS NOT NULL AND sender != ''
-          AND (list_unsubscribe IS NOT NULL OR body_unsubscribe_links IS NOT NULL)
-          AND (dmarc_fail = 0 OR dmarc_arc_override = 1)
-        ORDER BY date DESC, sender
-        LIMIT ?
-        `,
-      )
-      .all(SCAN_ROW_LIMIT) as EmailRow[];
-    const groups = new Map<string, EmailRow[]>();
-    for (const row of rows) {
-      if (safeSender(row.sender)) continue;
-      const key = candidateKey(row.sender, row.sender_domain);
-      const group = groups.get(key) ?? [];
-      group.push(row);
-      groups.set(key, group);
-    }
-    const candidates: Candidate[] = [];
-    let processed = 0;
-    for (const [key, group] of groups.entries()) {
-      processed += 1;
-      group.sort((a, b) => String(b.date ?? "").localeCompare(String(a.date ?? "")));
-      const rec = recommendation(group);
-      const representative = group.find(messageUnwanted) ?? group[0];
-      if (!representative) continue;
-      const categories = unique(group.map(effectiveCategory).filter(Boolean)).sort();
-      const actions = unique(group.map(effectiveAction).filter(Boolean)).sort();
-      const sources = unique(group.map((row) => (row.source ?? "").toLowerCase()).filter(Boolean)).sort();
-      const rfc8058PostUrls: string[] = [];
-      const listHttpUrls: string[] = [];
-      const listMailtos: string[] = [];
-      const bodyUnsubscribeUrls: string[] = [];
-      for (const row of group) {
-        const { httpUrls, mailtos } = extractUrls(row.list_unsubscribe);
-        if ((row.list_unsubscribe_post ?? "").includes("List-Unsubscribe=One-Click")) rfc8058PostUrls.push(...httpUrls);
-        listHttpUrls.push(...httpUrls);
-        listMailtos.push(...mailtos);
-        bodyUnsubscribeUrls.push(...parseBodyUrls(row.body_unsubscribe_links));
-      }
-      const candidate: Candidate = {
-        key,
-        sender: representative.sender,
-        sender_domain: representative.sender_domain ?? "",
-        sources: sources.join(", "),
-        status: rec.status,
-        selected: rec.selected,
-        reason: rec.reason,
-        base_status: rec.status,
-        base_selected: rec.selected,
-        base_reason: rec.reason,
-        category: effectiveCategory(representative),
-        action: effectiveAction(representative),
-        categories: categories.join(", "),
-        actions: actions.join(", "),
-        languages: unique(group.map((row) => messageLanguage(row) || "unknown")).sort().join(", "),
-        latest_date: group[0]?.date ?? "",
-        latest_subject: group[0]?.subject ?? "",
-        message_count: group.length,
-        unwanted_count: group.filter(messageUnwanted).length,
-        protected_count: group.filter(messageProtected).length,
-        spam_folder_count: group.filter(messageInSpamFolder).length,
-        non_english_count: group.filter((row) => !["", "en"].includes(messageLanguage(row))).length,
-        list_unsubscribe: representative.list_unsubscribe,
-        list_unsubscribe_post: representative.list_unsubscribe_post,
-        body_unsubscribe_links: representative.body_unsubscribe_links,
-        rfc8058_post_urls: unique(rfc8058PostUrls),
-        list_http_urls: unique(listHttpUrls),
-        list_mailtos: unique(listMailtos),
-        body_unsubscribe_urls: unique(bodyUnsubscribeUrls),
-        examples: group.slice(0, 5),
-      };
-      applyRequest(candidate, history.get(key));
-      candidates.push(candidate);
-      scanState = { ...scanState, processed, total: groups.size, phase: "score", message: "Scoring sender candidates" };
-    }
-    candidates.sort((a, b) => {
-      const score = (item: Candidate): number => Number(item.status === "recommended") * 10000 + (item.status === "review" ? 1000 : 0) + item.unwanted_count;
-      return score(b) - score(a) || b.latest_date.localeCompare(a.latest_date);
-    });
-    return candidates.slice(0, SCAN_CANDIDATE_LIMIT);
-  } finally {
-    db.close();
-  }
+  return scanAgentCandidates({
+    includeReview: true,
+    limit: SCAN_CANDIDATE_LIMIT,
+    rowLimit: SCAN_ROW_LIMIT,
+    progressCallback: (phase, processed, total, message) => {
+      scanState = { ...scanState, phase, processed, total, message };
+    },
+  }) as Candidate[];
 }
 
 function startScan(force = false): ScanState {
@@ -720,293 +402,96 @@ function startScan(force = false): ScanState {
   return publicScanState();
 }
 
-function publicScanState(): ScanState {
-  return { ...scanState, candidates: [] };
+function invalidateScanCache(): void {
+  try {
+    if (existsSync(scanCachePath())) unlinkSync(scanCachePath());
+  } catch {
+    // Cache invalidation is best-effort; a forced rescan still refreshes in-memory state.
+  }
+  scanState = {
+    state: "idle",
+    phase: "idle",
+    processed: 0,
+    total: 0,
+    message: "Email pull complete; refresh scan to load updated candidates",
+    candidate_count: 0,
+    selected_count: 0,
+    error: null,
+    candidates: [],
+  };
+}
+
+function publicScanState(): ScanState & { dashboard_frontend_iteration: number } {
+  return { ...scanState, candidates: [], dashboard_frontend_iteration: DASHBOARD_FRONTEND_ITERATION };
 }
 
 function publicExecuteState(): ExecuteState {
   return { ...executeState };
 }
 
+function publicPullState(): PullState {
+  return { ...pullState };
+}
+
+function redactPullLog(line: string): string {
+  return line
+    .replace(/fmu1-[A-Za-z0-9-]+/g, "******")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer ******");
+}
+
+function appendPullLog(message: string): void {
+  const clean = redactPullLog(message.trim());
+  if (!clean) return;
+  console.log(`email-pull-fastmail: ${clean}`);
+  pullState = { ...pullState, logs: [...pullState.logs, `[${new Date().toLocaleTimeString()}] ${clean}`].slice(-500) };
+}
+
+function appendPullChunk(chunk: Buffer): void {
+  for (const line of chunk.toString("utf8").split(/\r?\n/)) appendPullLog(line);
+}
+
+function startFastmailPull(): PullState {
+  if (pullProcess) return publicPullState();
+  const started = new Date().toISOString();
+  pullState = {
+    state: "running",
+    provider: "fastmail",
+    message: "Pulling new Fastmail emails",
+    logs: [`[${new Date().toLocaleTimeString()}] Starting Fastmail new-email pull via email-sort ingest fastmail --new-only`],
+    started_at: started,
+    finished_at: null,
+    error: null,
+  };
+  pullProcess = spawn("uv", ["run", "email-sort", "ingest", "fastmail", "--new-only"], {
+    cwd: process.cwd(),
+    env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0", PYTHONUNBUFFERED: "1" },
+  });
+  pullProcess.stdout.on("data", appendPullChunk);
+  pullProcess.stderr.on("data", appendPullChunk);
+  pullProcess.on("error", (error) => {
+    appendPullLog(`Fastmail pull failed to start: ${errorMessage(error)}`);
+    pullState = { ...pullState, state: "error", message: "Fastmail pull failed to start", error: errorMessage(error), finished_at: new Date().toISOString() };
+    pullProcess = null;
+  });
+  pullProcess.on("close", (code, signal) => {
+    const detail = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
+    if (code === 0) {
+      appendPullLog(`Fastmail pull complete (${detail}).`);
+      invalidateScanCache();
+      pullState = { ...pullState, state: "complete", message: "Fastmail pull complete; refreshing candidates", error: null, finished_at: new Date().toISOString() };
+    } else {
+      appendPullLog(`Fastmail pull failed (${detail}).`);
+      pullState = { ...pullState, state: "error", message: "Fastmail pull failed", error: detail, finished_at: new Date().toISOString() };
+    }
+    pullProcess = null;
+  });
+  return publicPullState();
+}
+
 function candidateMap(): Map<string, Candidate> {
   if (!scanState.candidates.length) scanState.candidates = scanCandidates();
   applyRequestHistory(scanState.candidates);
   return new Map(scanState.candidates.map((candidate) => [candidate.key, candidate]));
-}
-
-function actionKey(method: string, url: string): string {
-  return `${method}\u0000${url}`;
-}
-
-function dedupeActions(actions: Array<[string, string]>): Array<[string, string]> {
-  const seen = new Set<string>();
-  const deduped: Array<[string, string]> = [];
-  for (const [method, url] of actions) {
-    const key = actionKey(method, url);
-    if (!url || seen.has(key)) continue;
-    seen.add(key);
-    deduped.push([method, url]);
-  }
-  return deduped;
-}
-
-function privateOrReservedIp(address: string): boolean {
-  if (isIP(address) === 4) {
-    const parts = address.split(".").map(Number);
-    const [a, b] = parts;
-    return (
-      a === 10 ||
-      a === 127 ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 169 && b === 254) ||
-      a === 0 ||
-      a >= 224
-    );
-  }
-  if (isIP(address) === 6) {
-    const lower = address.toLowerCase();
-    return lower === "::1" || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80:");
-  }
-  return true;
-}
-
-async function safeHttpsUrl(url: string): Promise<{ safe: boolean; reason?: string }> {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:") return { safe: false, reason: "non-HTTPS URL" };
-    const addresses = await lookup(parsed.hostname, { all: true });
-    for (const address of addresses) {
-      if (privateOrReservedIp(address.address)) {
-        return { safe: false, reason: `blocked private or reserved address ${address.address}` };
-      }
-    }
-    return { safe: true };
-  } catch (error) {
-    return { safe: false, reason: errorMessage(error) };
-  }
-}
-
-async function requestWithBackoff(url: string, init: RequestInit): Promise<Response> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    try {
-      const response = await fetch(url, init);
-      const safe = await safeHttpsUrl(response.url);
-      if (!safe.safe) throw new Error(`unsafe redirect target: ${safe.reason ?? "unknown"}`);
-      if (![429, 500, 502, 503, 504].includes(response.status)) return response;
-      lastError = new Error(`HTTP ${response.status}`);
-    } catch (error) {
-      lastError = error;
-    }
-    await sleep(2 ** attempt * 1000 + Math.random() * 250);
-  }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
-}
-
-async function safeFetchOutcome(url: string, init: RequestInit, successStatus: (status: number) => boolean): Promise<{ success: boolean; message: string }> {
-  const safe = await safeHttpsUrl(url);
-  if (!safe.safe) return { success: false, message: safe.reason ?? "unsafe URL" };
-  try {
-    const response = await requestWithBackoff(url, init);
-    return { success: successStatus(response.status), message: `HTTP ${response.status}` };
-  } catch {
-    return { success: false, message: "request failed" };
-  }
-}
-
-async function rfc8058Post(url: string): Promise<{ success: boolean; message: string }> {
-  return safeFetchOutcome(url, {
-    method: "POST",
-    body: "List-Unsubscribe=One-Click",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    redirect: "follow",
-  }, (status) => status < 300);
-}
-
-async function httpGet(url: string): Promise<{ success: boolean; message: string }> {
-  return safeFetchOutcome(url, { method: "GET", redirect: "follow" }, (status) => status < 400);
-}
-
-function isUnsubscribeClickText(text: string): boolean {
-  const normalized = text.replace(/\s+/g, " ").trim().toLowerCase();
-  if (!normalized) return false;
-  if (NEGATIVE_CLICK_TEXT.some((term) => normalized.includes(term))) return false;
-  return CLICK_TEXT.some((term) => normalized.includes(term));
-}
-
-function hasSuccessText(text: string): boolean {
-  const normalized = text.replace(/\s+/g, " ").trim().toLowerCase();
-  return SUCCESS_TEXT.some((term) => normalized.includes(term));
-}
-
-function frontmostAppName(): string | null {
-  if (platform() !== "darwin") return null;
-  const result = spawnSync("/usr/bin/osascript", ["-e", 'tell application "System Events" to get name of first application process whose frontmost is true'], {
-    encoding: "utf8",
-    timeout: 2000,
-  });
-  return result.stdout?.trim() || null;
-}
-
-function restoreFocus(appName: string | null): void {
-  if (!appName || platform() !== "darwin") return;
-  const escaped = appName.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  spawnSync("/usr/bin/osascript", ["-e", `tell application "${escaped}" to activate`], {
-    encoding: "utf8",
-    timeout: 2000,
-  });
-}
-
-async function browserUnsubscribe(
-  url: string,
-  senderDomain: string,
-  headless: boolean,
-): Promise<{ success: boolean; message: string; screenshotPath?: string | null }> {
-  const safe = await safeHttpsUrl(url);
-  if (!safe.safe) return { success: false, message: safe.reason ?? "unsafe URL" };
-  const previousApp = headless ? null : frontmostAppName();
-  let browser: Browser | null = null;
-  let screenshotPath: string | null = null;
-  try {
-    browser = await chromium.launch({ headless, args: ["--no-first-run", "--no-default-browser-check"] });
-    restoreFocus(previousApp);
-    const page = await browser.newPage();
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20_000 });
-    restoreFocus(previousApp);
-    await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => undefined);
-    let bodyText = await page.locator("body").innerText({ timeout: 5_000 }).catch(() => "");
-    if (hasSuccessText(bodyText)) return { success: true, message: "already showed unsubscribe success" };
-    for (let i = 0; i < 2; i += 1) {
-      const controls = await page.locator("button, input[type=submit], a").all();
-      let clicked = false;
-      for (const control of controls) {
-        const text = (await control.innerText().catch(async () => (await control.getAttribute("value")) ?? "")) || "";
-        if (!isUnsubscribeClickText(text)) continue;
-        await control.click({ timeout: 10_000 });
-        restoreFocus(previousApp);
-        clicked = true;
-        break;
-      }
-      if (!clicked) break;
-      await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => undefined);
-      bodyText = await page.locator("body").innerText({ timeout: 5_000 }).catch(() => "");
-      if (hasSuccessText(bodyText)) return { success: true, message: "unsubscribe success text found" };
-    }
-    const proofDir = join(dirname(dbPath()), "unsubscribe_proofs_ts");
-    mkdirSync(proofDir, { recursive: true });
-    const safeDomain = senderDomain.replace(/[^A-Za-z0-9_.-]/g, "_") || "unknown";
-    screenshotPath = join(proofDir, `${safeDomain}_${Date.now()}.png`);
-    await page.screenshot({ path: screenshotPath, fullPage: true }).catch(() => undefined);
-    return { success: false, message: "no confirmation element found", screenshotPath };
-  } catch (error) {
-    return { success: false, message: errorMessage(error), screenshotPath };
-  } finally {
-    await browser?.close().catch(() => undefined);
-    restoreFocus(previousApp);
-  }
-}
-
-function checkLocalSafetyLimit(db: DatabaseSync): string | null {
-  const hourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString().replace("T", " ").slice(0, 19);
-  const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().replace("T", " ").slice(0, 19);
-  const hourCount = (db.prepare("SELECT COUNT(*) AS count FROM unsubscribe_log WHERE attempted_at >= ?").get(hourAgo) as { count: number }).count;
-  const dayCount = (db.prepare("SELECT COUNT(*) AS count FROM unsubscribe_log WHERE attempted_at >= ?").get(dayAgo) as { count: number }).count;
-  if (hourCount >= LOCAL_MAX_PER_HOUR) return `local hourly safety limit reached (${hourCount}/${LOCAL_MAX_PER_HOUR})`;
-  if (dayCount >= LOCAL_MAX_PER_DAY) return `local daily safety limit reached (${dayCount}/${LOCAL_MAX_PER_DAY})`;
-  return null;
-}
-
-function logAttempt(
-  sender: string,
-  url: string,
-  method: string,
-  status: string,
-  errorMessage: string | null,
-  screenshotPath: string | null = null,
-): void {
-  const db = openDb();
-  try {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS unsubscribe_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        sender TEXT NOT NULL,
-        url TEXT NOT NULL,
-        method TEXT NOT NULL,
-        status TEXT NOT NULL,
-        screenshot_path TEXT,
-        attempted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        error_message TEXT
-      );
-    `);
-    db.prepare("INSERT INTO unsubscribe_log (sender, url, method, status, screenshot_path, error_message) VALUES (?, ?, ?, ?, ?, ?)").run(
-      sender,
-      url,
-      method,
-      status,
-      screenshotPath,
-      errorMessage,
-    );
-  } finally {
-    db.close();
-  }
-}
-
-async function processCandidate(candidate: Candidate, actionCache: Map<string, ActionResult>): Promise<ExecuteResult> {
-  const actions: Array<[string, string]> = [];
-  actions.push(...candidate.rfc8058_post_urls.map((url): [string, string] => ["rfc8058_post", url]));
-  actions.push(...candidate.list_http_urls.map((url): [string, string] => ["http_get", url]));
-  const browserUrls = unique([...candidate.list_http_urls, ...candidate.body_unsubscribe_urls.filter((url) => url.startsWith("http"))]);
-  actions.push(...browserUrls.map((url): [string, string] => ["browser_agent", url]));
-  actions.push(...candidate.list_mailtos.map((url): [string, string] => ["mailto", url]));
-  const deduped = dedupeActions(actions);
-  const rfcTotal = unique(candidate.rfc8058_post_urls).length;
-  const rfcSuccesses: string[] = [];
-  const attempts: ActionResult[] = [];
-  const errors: string[] = [];
-  for (const [method, url] of deduped) {
-    const key = actionKey(method, url);
-    const cached = actionCache.get(key);
-    if (cached) {
-      attempts.push({ ...cached, cached: true });
-      if (cached.status === "success" && method === "rfc8058_post") rfcSuccesses.push(url);
-      if (cached.status === "success" && method !== "rfc8058_post") return { sender: candidate.sender, status: "success", method, url, attempts, cached: true };
-      if (method === "rfc8058_post" && rfcSuccesses.length === rfcTotal) return { sender: candidate.sender, status: "success", method, url, urls: rfcSuccesses, attempts, cached: true };
-      errors.push(`${method} ${url}: cached ${cached.message ?? ""}`);
-      continue;
-    }
-    const db = openDb();
-    try {
-      const limited = checkLocalSafetyLimit(db);
-      if (limited) return { sender: candidate.sender, status: "rate_limited", error: limited, attempts };
-    } finally {
-      db.close();
-    }
-    let outcome: { success: boolean; message: string; screenshotPath?: string | null };
-    if (method === "rfc8058_post") outcome = await rfc8058Post(url);
-    else if (method === "http_get") outcome = await httpGet(url);
-    else if (method === "browser_agent") outcome = await browserUnsubscribe(url, candidate.sender_domain, executeOptions.browserHeadless);
-    else outcome = { success: false, message: "mailto fallback is not implemented in the TypeScript dashboard yet" };
-    const actionResult: ActionResult = {
-      method,
-      url,
-      status: outcome.success ? "success" : "failed",
-      message: outcome.message,
-      screenshot_path: outcome.screenshotPath ?? null,
-    };
-    actionCache.set(key, actionResult);
-    attempts.push(actionResult);
-    logAttempt(candidate.sender, url, method, actionResult.status, outcome.message, outcome.screenshotPath ?? null);
-    if (method === "rfc8058_post") {
-      if (outcome.success) rfcSuccesses.push(url);
-      if (rfcSuccesses.length === rfcTotal) return { sender: candidate.sender, status: "success", method, url, urls: rfcSuccesses, attempts };
-      errors.push(`${method} ${url}: ${outcome.message}`);
-      continue;
-    }
-    if (outcome.success) return { sender: candidate.sender, status: "success", method, url, attempts };
-    errors.push(`${method} ${url}: ${outcome.message}`);
-  }
-  return { sender: candidate.sender, status: "failed", error: errors.join("; ") || "no unsubscribe target found", attempts };
 }
 
 function appendExecuteLog(message: string): void {
@@ -1016,10 +501,53 @@ function appendExecuteLog(message: string): void {
 
 function startExecute(keys: Set<string>, showBrowser: boolean): ExecuteState {
   if (executeRunning) return publicExecuteState();
-  executeRunning = true;
   executeOptions = { browserHeadless: !showBrowser };
+  const requestedKeys = [...keys].filter(Boolean);
+  if (!requestedKeys.length) {
+    executeState = {
+      state: "error",
+      processed: 0,
+      total: 0,
+      message: "No unsubscribe candidates were submitted",
+      logs: [`[${new Date().toLocaleTimeString()}] No candidate keys received by server.`],
+      results: [],
+      current_key: null,
+      error: "No candidate keys received by server",
+    };
+    return publicExecuteState();
+  }
   const map = candidateMap();
-  const candidates = [...keys].map((key) => map.get(key)).filter((candidate): candidate is Candidate => Boolean(candidate));
+  let unknownKeys = requestedKeys.filter((key) => !map.has(key));
+  if (unknownKeys.length) {
+    const needed = new Set(unknownKeys);
+    const fullScan = scanAgentCandidates({ includeReview: true, limit: null, rowLimit: null }) as Candidate[];
+    applyRequestHistory(fullScan);
+    const existing = new Set(scanState.candidates.map((candidate) => candidate.key));
+    for (const candidate of fullScan) {
+      if (!needed.has(candidate.key)) continue;
+      map.set(candidate.key, candidate);
+      if (!existing.has(candidate.key)) scanState.candidates.push(candidate);
+    }
+    unknownKeys = requestedKeys.filter((key) => !map.has(key));
+  }
+  const candidates = requestedKeys.map((key) => map.get(key)).filter((candidate): candidate is Candidate => Boolean(candidate));
+  if (!candidates.length) {
+    executeState = {
+      state: "error",
+      processed: 0,
+      total: 0,
+      message: "No submitted candidates matched the current scan",
+      logs: [
+        `[${new Date().toLocaleTimeString()}] Received ${requestedKeys.length} candidate key(s), but none matched the current scan.`,
+        `[${new Date().toLocaleTimeString()}] First unknown key: ${unknownKeys[0] ?? "(none)"}`,
+      ],
+      results: [],
+      current_key: null,
+      error: "Refresh the scan and try again; selected rows came from stale or mismatched candidate data.",
+    };
+    return publicExecuteState();
+  }
+  executeRunning = true;
   executeState = {
     state: "running",
     processed: 0,
@@ -1030,6 +558,7 @@ function startExecute(keys: Set<string>, showBrowser: boolean): ExecuteState {
     current_key: null,
     error: null,
   };
+  if (unknownKeys.length) appendExecuteLog(`Skipped ${unknownKeys.length} submitted candidate key(s) that were not in the current scan.`);
   void Promise.resolve()
     .then(async () => {
       const actionCache = new Map<string, ActionResult>();
@@ -1042,9 +571,12 @@ function startExecute(keys: Set<string>, showBrowser: boolean): ExecuteState {
           appendExecuteLog(message);
         };
         log(`Starting ${candidate.sender}`);
-        if (showBrowser) log("Browser fallback will open visible Chromium windows when needed.");
         executeState = { ...executeState, processed: index, current_key: candidate.key, message: `Attempting unsubscribe for ${candidate.sender}` };
-        const result = await processCandidate(candidate, actionCache);
+        const result = await processAgentCandidate(candidate, {
+          actionCache,
+          browserHeadless: executeOptions.browserHeadless,
+          progressCallback: log,
+        });
         result.key = candidate.key;
         results.push(result);
         if (result.status === "rate_limited") {
@@ -1077,6 +609,23 @@ function escapeHtml(value: unknown): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function previewText(value: string, maxLength = REASON_PREVIEW_LENGTH): string {
+  const compact = value.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLength) return compact;
+  return `${compact.slice(0, maxLength).trimEnd()}...`;
+}
+
+function reasonHtml(candidate: Candidate): string {
+  const reason = candidate.reason.trim();
+  const shouldTruncate = reason.length > REASON_PREVIEW_LENGTH;
+  if (!shouldTruncate) return escapeHtml(reason);
+  const detailTitle = candidate.status.includes("failed") ? "Failed attempt detail" : "Reason detail";
+  return `
+    <span class="reason-summary">${escapeHtml(previewText(reason))}</span>
+    <button class="secondary small reason-detail-toggle" type="button" data-title="${escapeHtml(detailTitle)}" data-detail="${escapeHtml(reason)}">More</button>
+  `;
 }
 
 function normalizeReadableText(text: string): string {
@@ -1194,7 +743,7 @@ function candidateRow(candidate: Candidate): string {
     )
     .join("");
   return `
-    <tr class="candidate-row" data-selected-default="${candidate.selected}" data-status="${escapeHtml(candidate.status)}" data-first-email-id="${candidate.examples[0]?.id ?? ""}">
+    <tr class="candidate-row" data-selected-default="${candidate.selected}" data-status="${escapeHtml(candidate.status)}">
       <td><input type="checkbox" name="candidate" value="${escapeHtml(candidate.key)}"${checked}${disabled}></td>
       <td><span class="badge ${escapeHtml(candidate.status)}">${escapeHtml(candidate.status)}</span></td>
       <td><strong>${sourceMarkerHtml(candidate.sources)}${escapeHtml(candidate.sender)}</strong><div class="muted">${escapeHtml(candidate.sender_domain)}</div></td>
@@ -1204,7 +753,7 @@ function candidateRow(candidate: Candidate): string {
       <td>${escapeHtml(candidate.actions)}</td>
       <td>${escapeHtml(candidate.languages)}</td>
       <td>${escapeHtml(candidate.latest_subject)}</td>
-      <td>${escapeHtml(candidate.reason)}</td>
+      <td class="reason-cell">${reasonHtml(candidate)}</td>
       <td><button class="secondary small preview-toggle" type="button" data-target="${rowId}">Preview</button></td>
     </tr>
     <tr id="${rowId}" class="preview-row" hidden><td colspan="11"><div class="preview-grid">${examples || "<p>No previews.</p>"}</div></td></tr>
@@ -1253,12 +802,15 @@ function page(): string {
     button.secondary { background: #30363d; }
     button.small { padding: .35rem .55rem; font-size: .8rem; }
     progress { width: min(44rem, 100%); height: 1rem; accent-color: #238636; }
-    .server-health { position: fixed; top: .65rem; left: .65rem; z-index: 20; display: flex; align-items: center; gap: .4rem; border: 1px solid #238636; border-radius: 999px; padding: .32rem .55rem; background: #0f2419; color: #aff5b4; box-shadow: 0 8px 24px rgba(0,0,0,.35); font-size: .78rem; line-height: 1; }
-    .server-health.offline { border-color: #f85149; background: #2d1117; color: #ffdcd7; }
+    .status-tags { position: fixed; top: .65rem; right: .65rem; z-index: 20; display: flex; flex-direction: column; align-items: flex-end; gap: .4rem; }
+    .status-tag { display: flex; align-items: center; gap: .4rem; border: 1px solid #238636; border-radius: 999px; padding: .32rem .55rem; background: #0f2419; color: #aff5b4; box-shadow: 0 8px 24px rgba(0,0,0,.35); font-size: .78rem; line-height: 1; }
+    .status-tag.offline { border-color: #f85149; background: #2d1117; color: #ffdcd7; }
+    .status-tag.stale { border-color: #d29922; background: #2b2105; color: #f2cc60; }
+    .status-tag[hidden] { display: none; }
     .server-dot { width: .5rem; height: .5rem; border-radius: 999px; background: currentColor; }
     .toolbar { position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; background: rgba(13,17,23,.96); padding: 1rem 0; z-index: 1; }
-    .status, .execute-panel, .table-loading { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
-    .table-loading[hidden], .execute-panel[hidden], .preview-row[hidden] { display: none; }
+    .status, .execute-panel, .pull-panel, .table-loading { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+    .table-loading[hidden], .execute-panel[hidden], .pull-panel[hidden], .preview-row[hidden] { display: none; }
     .execute-log { max-height: 18rem; overflow: auto; background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: .75rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; white-space: pre-wrap; }
     .candidate-table { width: 100%; border-collapse: collapse; font-size: .88rem; table-layout: fixed; }
     .candidate-table th, .candidate-table td { border-bottom: 1px solid #30363d; padding: .45rem .5rem; vertical-align: top; }
@@ -1274,27 +826,35 @@ function page(): string {
     .muted { color: #8b949e; }
     .error { color: #ff7b72; }
     .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .reason-cell { overflow-wrap: anywhere; }
+    .reason-summary { display: block; max-height: 2.8em; overflow: hidden; line-height: 1.4; }
+    .reason-detail-toggle { margin-top: .35rem; }
     .preview-row td { background: #161b22; padding: .8rem; }
     .preview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(24rem, 1fr)); gap: .7rem; }
     .email-preview { border: 1px solid #30363d; border-radius: 8px; padding: .7rem; background: #0d1117; }
     .email-summary { border-left: 4px solid #238636; background: #161b22; padding: .75rem .9rem; margin: 0 0 1rem; color: #e6edf3; line-height: 1.45; }
     .email-summary.compact { border-left-width: 3px; padding: .45rem .6rem; margin: .55rem 0; font-size: .9rem; }
     .modal { position: fixed; inset: 3vh 3vw; z-index: 10; display: grid; grid-template-rows: auto 1fr; background: #0d1117; border: 1px solid #30363d; border-radius: 14px; box-shadow: 0 20px 80px rgba(0,0,0,.65); }
-    .modal[hidden], .hover-preview[hidden] { display: none; }
+    .modal[hidden] { display: none; }
     .modal-bar { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .8rem 1rem; border-bottom: 1px solid #30363d; background: #161b22; border-radius: 14px 14px 0 0; }
     .modal-content { overflow: auto; padding: 1.2rem min(5vw, 4rem); }
-    .hover-preview { position: fixed; right: 2vw; top: 10vh; z-index: 9; width: min(46rem, 46vw); max-height: 78vh; overflow: auto; background: #0d1117; border: 1px solid #30363d; border-radius: 12px; box-shadow: 0 18px 60px rgba(0,0,0,.55); padding: 1rem; }
     .email-full-header h2 { margin: 0 0 .6rem; font-size: 1.35rem; }
     .email-full-meta { display: flex; flex-wrap: wrap; gap: .5rem 1rem; color: #8b949e; margin-bottom: 1rem; }
     .email-full-body { max-width: 72rem; font-size: 1rem; line-height: 1.55; }
+    .detail-text { white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .9rem; line-height: 1.45; }
   </style>
 </head>
 <body>
-  <section id="server-health" class="server-health"><span class="server-dot"></span><span id="server-health-message">Server connected.</span></section>
-  <header><h1>TypeScript Unsubscribe Dashboard</h1><button id="refresh" class="secondary" type="button">Refresh scan</button></header>
+  <div class="status-tags">
+    <section id="server-health" class="status-tag"><span class="server-dot"></span><span id="server-health-message">Server connected.</span></section>
+    <section id="frontend-version" class="status-tag stale" hidden><span class="server-dot"></span><span id="frontend-version-message">Frontend stale.</span></section>
+  </div>
+  <header><h1>TypeScript Unsubscribe Dashboard</h1><div><button id="pull-fastmail" class="secondary" type="button">Pull new Fastmail emails</button> <button id="refresh" class="secondary" type="button">Refresh scan</button></div></header>
   <section class="status"><p id="scan-message">Starting candidate scan...</p><progress id="scan-progress"></progress><p id="scan-count" class="muted"></p></section>
+  <section id="pull-panel" class="pull-panel" hidden><h2>Email pull</h2><p id="pull-message">No email pull running</p><button id="copy-pull-logs" class="secondary small" type="button">Copy logs</button><div id="pull-log" class="execute-log"></div></section>
   <section id="execute-panel" class="execute-panel" hidden><h2>Unsubscribe execution</h2><p id="execute-message">Waiting to start...</p><progress id="execute-progress"></progress><p id="execute-count" class="muted"></p><button id="copy-logs" class="secondary small" type="button">Copy logs</button><div id="execute-log" class="execute-log"></div></section>
   <form method="post" action="/execute">
+    <input type="hidden" name="csrf_token" value="${CSRF_TOKEN}">
     <div class="toolbar">
       <button id="execute-selected" type="submit">Execute checked unsubscribe jobs</button>
       <button id="keep-selected" class="secondary" type="button">Keep checked senders</button>
@@ -1311,7 +871,6 @@ function page(): string {
     <div class="modal-bar"><strong id="email-modal-title">Email preview</strong><button id="email-modal-close" class="secondary" type="button">Close</button></div>
     <div id="email-modal-content" class="modal-content"></div>
   </div>
-  <aside id="hover-preview" class="hover-preview" hidden></aside>
 <script>
 const message = document.getElementById("scan-message");
 const progress = document.getElementById("scan-progress");
@@ -1325,44 +884,96 @@ const executeProgress = document.getElementById("execute-progress");
 const executeCount = document.getElementById("execute-count");
 const executeLog = document.getElementById("execute-log");
 const copyLogs = document.getElementById("copy-logs");
+const pullPanel = document.getElementById("pull-panel");
+const pullMessage = document.getElementById("pull-message");
+const pullLog = document.getElementById("pull-log");
+const pullFastmail = document.getElementById("pull-fastmail");
+const copyPullLogs = document.getElementById("copy-pull-logs");
 const executeSelected = document.getElementById("execute-selected");
 const keepSelected = document.getElementById("keep-selected");
 const showBrowser = document.getElementById("show-browser");
 const serverHealth = document.getElementById("server-health");
 const serverHealthMessage = document.getElementById("server-health-message");
+const frontendVersion = document.getElementById("frontend-version");
+const frontendVersionMessage = document.getElementById("frontend-version-message");
 const emailModal = document.getElementById("email-modal");
 const emailModalTitle = document.getElementById("email-modal-title");
 const emailModalContent = document.getElementById("email-modal-content");
 const emailModalClose = document.getElementById("email-modal-close");
-const hoverPreview = document.getElementById("hover-preview");
-const hoverCache = new Map();
+const emailCache = new Map();
+const csrfToken = ${JSON.stringify(CSRF_TOKEN)};
+const dashboardFrontendIteration = ${JSON.stringify(DASHBOARD_FRONTEND_ITERATION)};
 let polling = null;
 let executePolling = null;
-let hoverTimer = null;
-let hoveredRow = null;
+let pullPolling = null;
 function setServerHealth(online, text) {
-  serverHealth.className = "server-health" + (online ? "" : " offline");
+  serverHealth.className = "status-tag" + (online ? "" : " offline");
   serverHealthMessage.textContent = text || (online ? "Server connected." : "Server offline or restarting.");
 }
+function setFrontendIteration(currentIteration) {
+  if (typeof currentIteration !== "number") return;
+  const stale = currentIteration !== dashboardFrontendIteration;
+  frontendVersion.hidden = !stale;
+  if (stale) frontendVersionMessage.textContent = "Frontend stale: page " + dashboardFrontendIteration + ", server " + currentIteration + ". Refresh.";
+}
 async function fetchJson(url, options = {}, label = "request") {
+  let response = null;
   try {
-    const response = await fetch(url, options);
-    if (!response.ok) throw new Error("HTTP " + response.status);
+    const headers = new Headers(options.headers || {});
+    headers.set("X-CSRF-Token", csrfToken);
+    response = await fetch(url, {...options, headers});
     const data = await response.json();
+    if (!response.ok) throw new Error(data.error || data.message || ("HTTP " + response.status));
     setServerHealth(true);
+    setFrontendIteration(data.dashboard_frontend_iteration);
     return data;
   } catch (error) {
-    setServerHealth(false, label + " failed: " + error.message + ". Server may be stopped or restarting.");
+    setServerHealth(Boolean(response), label + " failed: " + error.message + (response ? "" : ". Server may be stopped or restarting."));
     throw error;
   }
 }
 async function startScan(force = false) {
   tableLoading.hidden = false;
   tableLoading.textContent = "Loading candidates...";
-  await fetchJson("/api/scan" + (force ? "?force=1" : ""), {method: "POST"}, "Start scan").catch(() => null);
+  const body = new URLSearchParams();
+  body.set("csrf_token", csrfToken);
+  await fetchJson("/api/scan" + (force ? "?force=1" : ""), {method: "POST", body}, "Start scan").catch(() => null);
   if (polling) clearInterval(polling);
   polling = setInterval(pollStatus, 500);
   await pollStatus();
+}
+async function startFastmailPull() {
+  pullPanel.hidden = false;
+  pullLog.textContent = "";
+  pullMessage.textContent = "Starting Fastmail pull...";
+  pullFastmail.disabled = true;
+  const body = new URLSearchParams();
+  body.set("csrf_token", csrfToken);
+  const started = await fetchJson("/api/pull/fastmail", {method: "POST", body}, "Start Fastmail pull").catch((error) => {
+    pullMessage.textContent = "Could not start Fastmail pull: " + error.message;
+    pullLog.textContent = error.message;
+    pullFastmail.disabled = false;
+    return null;
+  });
+  if (!started) return;
+  if (pullPolling) clearInterval(pullPolling);
+  pullPolling = setInterval(pollPull, 1000);
+  await pollPull();
+}
+async function pollPull() {
+  const status = await fetchJson("/api/pull/status", {}, "Fastmail pull status").catch(() => null);
+  if (!status) return;
+  pullPanel.hidden = false;
+  pullMessage.textContent = status.error ? status.message + ": " + status.error : status.message;
+  pullMessage.className = status.state === "error" ? "error" : "";
+  pullLog.textContent = (status.logs || []).join("\\n");
+  pullLog.scrollTop = pullLog.scrollHeight;
+  pullFastmail.disabled = status.state === "running";
+  if (["complete", "error"].includes(status.state) && pullPolling) {
+    clearInterval(pullPolling);
+    pullPolling = null;
+    if (status.state === "complete") await startScan(true);
+  }
 }
 async function pollStatus() {
   const status = await fetchJson("/api/status", {}, "Scan status").catch(() => null);
@@ -1391,12 +1002,28 @@ async function startExecute(event) {
   executePanel.hidden = false;
   executeLog.textContent = "";
   if (!selected.length) { executeMessage.textContent = "No candidates selected."; return; }
-  for (const key of selected) markRowStatus(key, "queued", "queued");
   executeSelected.disabled = true;
+  executeMessage.textContent = "Submitting " + selected.length + " selected candidate(s)...";
+  executeCount.textContent = "0/" + selected.length;
   const body = new URLSearchParams();
+  body.set("csrf_token", csrfToken);
   for (const key of selected) body.append("candidate", key);
   body.set("show_browser", showBrowser.checked ? "1" : "0");
-  await fetchJson("/api/execute", {method: "POST", body}, "Start unsubscribe job").catch(() => null);
+  const started = await fetchJson("/api/execute", {method: "POST", body}, "Start unsubscribe job").catch((error) => {
+    executeMessage.textContent = "Could not start unsubscribe job: " + error.message;
+    executeLog.textContent = error.message;
+    executeSelected.disabled = false;
+    return null;
+  });
+  if (!started || started.state === "error") {
+    if (started) {
+      executeMessage.textContent = started.error ? started.message + ": " + started.error : started.message;
+      executeLog.textContent = (started.logs || []).join("\\n");
+    }
+    executeSelected.disabled = false;
+    return;
+  }
+  for (const key of selected) markRowStatus(key, "queued", "queued");
   if (executePolling) clearInterval(executePolling);
   executePolling = setInterval(pollExecute, 1000);
   await pollExecute();
@@ -1409,6 +1036,7 @@ async function keepChecked() {
     return;
   }
   const body = new URLSearchParams();
+  body.set("csrf_token", csrfToken);
   for (const key of selected) body.append("candidate", key);
   keepSelected.disabled = true;
   const result = await fetchJson("/api/keep", {method: "POST", body}, "Keep selected senders").catch(() => null);
@@ -1443,19 +1071,13 @@ function markRowStatus(key, className, label, disable = false) {
   if (disable) checkbox.disabled = true;
 }
 async function loadEmailPreview(emailId) {
-  if (!hoverCache.has(emailId)) {
-    hoverCache.set(emailId, await fetchJson("/api/email?id=" + encodeURIComponent(emailId), {}, "Load email preview"));
+  if (!emailCache.has(emailId)) {
+    emailCache.set(emailId, await fetchJson("/api/email?id=" + encodeURIComponent(emailId), {}, "Load email preview"));
   }
-  return hoverCache.get(emailId);
-}
-async function showHoverPreview(emailId) {
-  if (!emailId) return;
-  hoverPreview.hidden = false;
-  hoverPreview.innerHTML = '<p class="muted">Loading preview...</p>';
-  const data = await loadEmailPreview(emailId).catch((error) => ({error: error.message}));
-  hoverPreview.innerHTML = data.html || '<p class="error">' + (data.error || "Could not load email") + "</p>";
+  return emailCache.get(emailId);
 }
 document.getElementById("refresh").addEventListener("click", () => startScan(true));
+pullFastmail.addEventListener("click", startFastmailPull);
 document.getElementById("select-recommended").addEventListener("click", () => setChecks("recommended"));
 document.getElementById("select-all").addEventListener("click", () => setChecks("all"));
 document.getElementById("select-none").addEventListener("click", () => setChecks("none"));
@@ -1465,22 +1087,24 @@ copyLogs.addEventListener("click", async () => {
   copyLogs.textContent = "Copied";
   window.setTimeout(() => { copyLogs.textContent = "Copy logs"; }, 1200);
 });
+copyPullLogs.addEventListener("click", async () => {
+  await navigator.clipboard.writeText(pullLog.textContent || "");
+  copyPullLogs.textContent = "Copied";
+  window.setTimeout(() => { copyPullLogs.textContent = "Copy logs"; }, 1200);
+});
 document.querySelector('form[action="/execute"]').addEventListener("submit", startExecute);
-list.addEventListener("mouseover", (event) => {
-  const row = event.target.closest(".candidate-row");
-  if (!row || row === hoveredRow || !row.dataset.firstEmailId) return;
-  hoveredRow = row;
-  clearTimeout(hoverTimer);
-  hoverTimer = setTimeout(() => showHoverPreview(row.dataset.firstEmailId), 350);
-});
-list.addEventListener("mouseout", (event) => {
-  const row = event.target.closest(".candidate-row");
-  if (!row || row.contains(event.relatedTarget)) return;
-  hoveredRow = null;
-  clearTimeout(hoverTimer);
-  hoverPreview.hidden = true;
-});
 list.addEventListener("click", (event) => {
+  const detailButton = event.target.closest(".reason-detail-toggle");
+  if (detailButton) {
+    emailModal.hidden = false;
+    emailModalTitle.textContent = detailButton.dataset.title || "Detail";
+    emailModalContent.textContent = "";
+    const detail = document.createElement("pre");
+    detail.className = "detail-text";
+    detail.textContent = detailButton.dataset.detail || "";
+    emailModalContent.append(detail);
+    return;
+  }
   const moreButton = event.target.closest(".more-toggle");
   if (moreButton) {
     emailModal.hidden = false;
@@ -1528,6 +1152,50 @@ function sendHtml(response: ServerResponse, html: string): void {
   response.end(html);
 }
 
+function allowedHost(request: IncomingMessage): boolean {
+  const host = request.headers.host?.toLowerCase();
+  const allowed = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`]);
+  if (["127.0.0.1", "localhost", "::1", "[::1]"].includes(HOST.toLowerCase())) {
+    allowed.add(`${HOST.toLowerCase().replace(/^::1$/, "[::1]")}:${PORT}`);
+  }
+  return Boolean(host && allowed.has(host));
+}
+
+function sameOrigin(request: IncomingMessage): boolean {
+  const host = request.headers.host?.toLowerCase();
+  const origin = request.headers.origin;
+  if (origin && origin !== `http://${host}`) return false;
+  const fetchSite = request.headers["sec-fetch-site"];
+  if (fetchSite && !["same-origin", "none"].includes(String(fetchSite))) return false;
+  return true;
+}
+
+function requestCsrfToken(request: IncomingMessage, params?: URLSearchParams): string | null {
+  const headerToken = request.headers["x-csrf-token"];
+  if (Array.isArray(headerToken)) return headerToken[0] ?? null;
+  return headerToken ?? params?.get("csrf_token") ?? null;
+}
+
+function validCsrfToken(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const actual = Buffer.from(value);
+  const expected = Buffer.from(CSRF_TOKEN);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function rejectForbidden(response: ServerResponse): void {
+  response.writeHead(403, { "Content-Type": "application/json" });
+  response.end(JSON.stringify({ error: "forbidden" }));
+}
+
+function authorizedApiRequest(request: IncomingMessage, params?: URLSearchParams): boolean {
+  return allowedHost(request) && sameOrigin(request) && validCsrfToken(requestCsrfToken(request, params));
+}
+
+function authorizedPageRequest(request: IncomingMessage): boolean {
+  return allowedHost(request) && sameOrigin(request);
+}
+
 async function readBody(request: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -1542,10 +1210,14 @@ function createDashboardServer() {
   return createServer(async (request, response) => {
   const parsed = new URL(request.url ?? "/", `http://${HOST}:${PORT}`);
   try {
-    if (request.method === "GET" && parsed.pathname === "/") return sendHtml(response, page());
+    if (request.method === "GET" && parsed.pathname === "/") {
+      if (!authorizedPageRequest(request)) return rejectForbidden(response);
+      return sendHtml(response, page());
+    }
     if (request.method === "GET" && parsed.pathname === "/api/status") return sendJson(response, publicScanState());
     if (request.method === "GET" && parsed.pathname === "/api/candidates") return sendJson(response, candidatePayload());
     if (request.method === "GET" && parsed.pathname === "/api/execute/status") return sendJson(response, publicExecuteState());
+    if (request.method === "GET" && parsed.pathname === "/api/pull/status") return sendJson(response, publicPullState());
     if (request.method === "GET" && parsed.pathname === "/api/email") {
       const id = Number(parsed.searchParams.get("id") ?? "");
       if (!Number.isInteger(id)) {
@@ -1554,14 +1226,25 @@ function createDashboardServer() {
       }
       return sendJson(response, emailPayload(id));
     }
-    if (request.method === "POST" && parsed.pathname === "/api/scan") return sendJson(response, startScan(parsed.searchParams.get("force") === "1"));
+    if (request.method === "POST" && parsed.pathname === "/api/scan") {
+      const params = new URLSearchParams(await readBody(request));
+      if (!authorizedApiRequest(request, params)) return rejectForbidden(response);
+      return sendJson(response, startScan(parsed.searchParams.get("force") === "1"));
+    }
+    if (request.method === "POST" && parsed.pathname === "/api/pull/fastmail") {
+      const params = new URLSearchParams(await readBody(request));
+      if (!authorizedApiRequest(request, params)) return rejectForbidden(response);
+      return sendJson(response, startFastmailPull());
+    }
     if (request.method === "POST" && parsed.pathname === "/api/execute") {
       const params = new URLSearchParams(await readBody(request));
+      if (!authorizedApiRequest(request, params)) return rejectForbidden(response);
       const selected = new Set(params.getAll("candidate"));
       return sendJson(response, startExecute(selected, params.get("show_browser") !== "0"));
     }
     if (request.method === "POST" && parsed.pathname === "/api/keep") {
       const params = new URLSearchParams(await readBody(request));
+      if (!authorizedApiRequest(request, params)) return rejectForbidden(response);
       return sendJson(response, keepCandidates(new Set(params.getAll("candidate"))));
     }
     response.writeHead(404);

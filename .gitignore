@@ -25,3 +25,6 @@ conf.toml
 ingestion_dumps/
 scratch/
 out/
+unsubscribe_dashboard_scan_cache_ts.json
+unsubscribe_proofs/
+unsubscribe_proofs_ts/

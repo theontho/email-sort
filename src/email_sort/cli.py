@@ -20,7 +20,7 @@ def command_ingest(args):
     if args.source == "fastmail":
         from email_sort.ingest_fastmail import ingest_fastmail
 
-        ingest_fastmail(args.name)
+        ingest_fastmail(args.name, new_only=args.new_only)
     elif args.source == "mbox":
         from email_sort.ingest_mbox import parse_mbox
 
@@ -415,6 +415,11 @@ def build_parser():
         "--source",
         default="fastmail",
         help="Source name to store for imported Fastmail messages (default: fastmail)",
+    )
+    fastmail.add_argument(
+        "--new-only",
+        action="store_true",
+        help="Only pull Fastmail messages newer than the latest local Fastmail message",
     )
     fastmail.set_defaults(func=command_ingest)
     mbox = ingest_sub.add_parser(

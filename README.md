@@ -7,7 +7,7 @@ A comprehensive, automated email sorting and classification pipeline designed to
 1. [uv](https://github.com/astral-sh/uv) installed.
 2. A local or remote LLM server exposing an OpenAI-compatible API (e.g., LM-Studio running locally).
 3. A Google Takeout `.mbox` export, OR a Fastmail API token.
-4. Optional for browser-based unsubscribe fallback: Playwright Chromium installed with `uv run playwright install chromium`.
+4. Optional for browser-based unsubscribe fallback: Playwright Chromium installed with `npx playwright install chromium`.
 
 ## Installation
 
@@ -116,7 +116,14 @@ email-sort analyze-senders
 npm run ts:dashboard
 ```
 
-The CLI executor remains available for non-dashboard runs:
+The TypeScript unsubscribe agent is available for non-dashboard runs and is the path the dashboard executor uses:
+
+```bash
+npm run ts:unsubscribe -- --dry-run
+npm run ts:unsubscribe -- --execute --yes
+```
+
+The legacy Python CLI executor remains in place until it is removed:
 
 ```bash
 email-sort unsubscribe --dry-run

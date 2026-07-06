@@ -22,17 +22,43 @@ def _auth_flag(auth_results: str, name: str, result: str) -> bool:
     return bool(re.search(rf"\b{re.escape(name)}\s*=\s*{re.escape(result)}\b", auth_results, re.I))
 
 
-def _fetch_all_email_ids(api_url: str, headers: dict, account_id: str) -> list[str]:
+def _latest_fastmail_received_at(source: str) -> str | None:
+    conn = get_db()
+    try:
+        row = conn.execute(
+            """
+            SELECT MAX(date) AS latest
+            FROM emails
+            WHERE source = ?
+              AND provider_id IS NOT NULL
+              AND provider_id != ''
+              AND date IS NOT NULL
+              AND date != ''
+            """,
+            (source,),
+        ).fetchone()
+        return row["latest"] if row and row["latest"] else None
+    finally:
+        conn.close()
+
+
+def _fetch_all_email_ids(
+    api_url: str, headers: dict, account_id: str, received_after: str | None = None
+) -> list[str]:
     email_ids: list[str] = []
     position = 0
     total = None
+    filter_condition = {"after": received_after} if received_after else None
     while True:
+        query_args = {"accountId": account_id, "position": position, "limit": 5000}
+        if filter_condition:
+            query_args["filter"] = filter_condition
         query_req = {
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
             "methodCalls": [
                 [
                     "Email/query",
-                    {"accountId": account_id, "position": position, "limit": 5000},
+                    query_args,
                     "0",
                 ]
             ],
@@ -54,7 +80,7 @@ def _fetch_all_email_ids(api_url: str, headers: dict, account_id: str) -> list[s
     return email_ids
 
 
-def ingest_fastmail(source: str = "fastmail"):
+def ingest_fastmail(source: str = "fastmail", new_only: bool = False):
     init_db()
     token = get_setting("fastmail_token")
     if not token:
@@ -70,8 +96,13 @@ def ingest_fastmail(source: str = "fastmail"):
     api_url = session["apiUrl"]
     account_id = session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
 
+    received_after = _latest_fastmail_received_at(source) if new_only else None
+    if received_after:
+        print(f"Pulling Fastmail messages received after {received_after}...")
+    elif new_only:
+        print("No existing Fastmail messages found; pulling full mailbox.")
     print("Querying Fastmail for message IDs...")
-    email_ids = _fetch_all_email_ids(api_url, headers, account_id)
+    email_ids = _fetch_all_email_ids(api_url, headers, account_id, received_after)
     print(f"Found {len(email_ids)} emails. Fetching details...")
 
     conn = get_db()
