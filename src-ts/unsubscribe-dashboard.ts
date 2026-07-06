@@ -801,16 +801,27 @@ function page(): string {
     button { background: #238636; color: inherit; border: 0; border-radius: 6px; padding: .7rem 1rem; font-weight: 700; cursor: pointer; }
     button.secondary { background: #30363d; }
     button.small { padding: .35rem .55rem; font-size: .8rem; }
-    progress { width: min(44rem, 100%); height: 1rem; accent-color: #238636; }
+    button.icon-button { display: inline-grid; place-items: center; width: 1.75rem; height: 1.75rem; padding: 0; line-height: 1; }
+    progress { width: min(18rem, 100%); height: .55rem; accent-color: #238636; }
     .status-tags { position: fixed; top: .65rem; right: .65rem; z-index: 20; display: flex; flex-direction: column; align-items: flex-end; gap: .4rem; }
     .status-tag { display: flex; align-items: center; gap: .4rem; border: 1px solid #238636; border-radius: 999px; padding: .32rem .55rem; background: #0f2419; color: #aff5b4; box-shadow: 0 8px 24px rgba(0,0,0,.35); font-size: .78rem; line-height: 1; }
     .status-tag.offline { border-color: #f85149; background: #2d1117; color: #ffdcd7; }
     .status-tag.stale { border-color: #d29922; background: #2b2105; color: #f2cc60; }
     .status-tag[hidden] { display: none; }
     .server-dot { width: .5rem; height: .5rem; border-radius: 999px; background: currentColor; }
-    .toolbar { position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; background: rgba(13,17,23,.96); padding: 1rem 0; z-index: 1; }
-    .status, .execute-panel, .pull-panel, .table-loading { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+    .toolbar { position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; background: rgba(13,17,23,.96); padding: .75rem 0; z-index: 1; }
+    .status, .execute-panel, .pull-panel, .table-loading { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: .55rem .7rem; margin: .6rem 0; }
     .table-loading[hidden], .execute-panel[hidden], .pull-panel[hidden], .preview-row[hidden] { display: none; }
+    .panel-header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: .45rem; }
+    .panel-header.compact { margin-bottom: 0; }
+    .panel-title { margin: 0; font-size: .9rem; line-height: 1.2; }
+    .panel-actions { display: flex; align-items: center; gap: .35rem; }
+    .panel-message { margin: 0; }
+    .progress-line { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(8rem, 18rem) auto; align-items: center; gap: .7rem; }
+    .copy-feedback { margin-left: .35rem; color: #aff5b4; font-weight: 700; }
+    .copy-feedback[hidden] { display: none; }
+    .copy-icon { position: relative; display: inline-block; width: .82rem; height: .92rem; border: 1.5px solid currentColor; border-radius: 2px; }
+    .copy-icon::before { content: ""; position: absolute; left: -.32rem; top: -.26rem; width: .82rem; height: .92rem; border: 1.5px solid currentColor; border-radius: 2px; opacity: .7; }
     .execute-log { max-height: 18rem; overflow: auto; background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: .75rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; white-space: pre-wrap; }
     .candidate-table { width: 100%; border-collapse: collapse; font-size: .88rem; table-layout: fixed; }
     .candidate-table th, .candidate-table td { border-bottom: 1px solid #30363d; padding: .45rem .5rem; vertical-align: top; }
@@ -850,9 +861,35 @@ function page(): string {
     <section id="frontend-version" class="status-tag stale" hidden><span class="server-dot"></span><span id="frontend-version-message">Frontend stale.</span></section>
   </div>
   <header><h1>TypeScript Unsubscribe Dashboard</h1><div><button id="pull-fastmail" class="secondary" type="button">Pull new Fastmail emails</button> <button id="refresh" class="secondary" type="button">Refresh scan</button></div></header>
-  <section class="status"><p id="scan-message">Starting candidate scan...</p><progress id="scan-progress"></progress><p id="scan-count" class="muted"></p></section>
-  <section id="pull-panel" class="pull-panel" hidden><h2>Email pull</h2><p id="pull-message">No email pull running</p><button id="copy-pull-logs" class="secondary small" type="button">Copy logs</button><div id="pull-log" class="execute-log"></div></section>
-  <section id="execute-panel" class="execute-panel" hidden><h2>Unsubscribe execution</h2><p id="execute-message">Waiting to start...</p><progress id="execute-progress"></progress><p id="execute-count" class="muted"></p><button id="copy-logs" class="secondary small" type="button">Copy logs</button><div id="execute-log" class="execute-log"></div></section>
+  <section id="scan-panel" class="status">
+    <div class="panel-header">
+      <strong class="panel-title">Scan</strong>
+      <button class="secondary small icon-button panel-dismiss" type="button" data-dismiss="scan-panel" aria-label="Dismiss scan status" title="Dismiss">x</button>
+    </div>
+    <div class="progress-line"><span id="scan-message">Starting candidate scan...</span><progress id="scan-progress"></progress><span id="scan-count" class="muted"></span></div>
+  </section>
+  <section id="pull-panel" class="pull-panel" hidden>
+    <div class="panel-header">
+      <h2 class="panel-title">Email pull</h2>
+      <div class="panel-actions">
+        <button id="copy-pull-logs" class="secondary small icon-button copy-log" type="button" aria-label="Copy email pull logs" title="Copy logs"><span class="copy-icon" aria-hidden="true"></span></button><span id="copy-pull-feedback" class="copy-feedback" hidden>Copied</span>
+        <button class="secondary small icon-button panel-dismiss" type="button" data-dismiss="pull-panel" aria-label="Dismiss email pull panel" title="Dismiss">x</button>
+      </div>
+    </div>
+    <p id="pull-message" class="panel-message">No email pull running</p>
+    <div id="pull-log" class="execute-log"></div>
+  </section>
+  <section id="execute-panel" class="execute-panel" hidden>
+    <div class="panel-header">
+      <h2 class="panel-title">Unsubscribe execution</h2>
+      <div class="panel-actions">
+        <button id="copy-logs" class="secondary small icon-button copy-log" type="button" aria-label="Copy unsubscribe execution logs" title="Copy logs"><span class="copy-icon" aria-hidden="true"></span></button><span id="copy-logs-feedback" class="copy-feedback" hidden>Copied</span>
+        <button class="secondary small icon-button panel-dismiss" type="button" data-dismiss="execute-panel" aria-label="Dismiss unsubscribe execution panel" title="Dismiss">x</button>
+      </div>
+    </div>
+    <div class="progress-line"><span id="execute-message">Waiting to start...</span><progress id="execute-progress"></progress><span id="execute-count" class="muted"></span></div>
+    <div id="execute-log" class="execute-log"></div>
+  </section>
   <form method="post" action="/execute">
     <input type="hidden" name="csrf_token" value="${CSRF_TOKEN}">
     <div class="toolbar">
@@ -864,7 +901,9 @@ function page(): string {
       <label><input id="show-browser" type="checkbox" checked> Show browser windows</label>
       <span id="candidate-summary">Loading candidates...</span>
     </div>
-    <div id="table-loading" class="table-loading" role="status" hidden>Loading candidates...</div>
+    <section id="table-loading" class="table-loading" role="status" hidden>
+      <div class="panel-header compact"><span id="table-loading-message">Loading candidates...</span><button class="secondary small icon-button panel-dismiss" type="button" data-dismiss="table-loading" aria-label="Dismiss table status" title="Dismiss">x</button></div>
+    </section>
     <div id="candidate-list"></div>
   </form>
   <div id="email-modal" class="modal" hidden>
@@ -875,20 +914,24 @@ function page(): string {
 const message = document.getElementById("scan-message");
 const progress = document.getElementById("scan-progress");
 const count = document.getElementById("scan-count");
+const scanPanel = document.getElementById("scan-panel");
 const list = document.getElementById("candidate-list");
 const summary = document.getElementById("candidate-summary");
 const tableLoading = document.getElementById("table-loading");
+const tableLoadingMessage = document.getElementById("table-loading-message");
 const executePanel = document.getElementById("execute-panel");
 const executeMessage = document.getElementById("execute-message");
 const executeProgress = document.getElementById("execute-progress");
 const executeCount = document.getElementById("execute-count");
 const executeLog = document.getElementById("execute-log");
 const copyLogs = document.getElementById("copy-logs");
+const copyLogsFeedback = document.getElementById("copy-logs-feedback");
 const pullPanel = document.getElementById("pull-panel");
 const pullMessage = document.getElementById("pull-message");
 const pullLog = document.getElementById("pull-log");
 const pullFastmail = document.getElementById("pull-fastmail");
 const copyPullLogs = document.getElementById("copy-pull-logs");
+const copyPullFeedback = document.getElementById("copy-pull-feedback");
 const executeSelected = document.getElementById("execute-selected");
 const keepSelected = document.getElementById("keep-selected");
 const showBrowser = document.getElementById("show-browser");
@@ -916,6 +959,19 @@ function setFrontendIteration(currentIteration) {
   frontendVersion.hidden = !stale;
   if (stale) frontendVersionMessage.textContent = "Frontend stale: page " + dashboardFrontendIteration + ", server " + currentIteration + ". Refresh.";
 }
+function setTableLoading(text) {
+  tableLoading.hidden = false;
+  tableLoadingMessage.textContent = text;
+}
+function dismissPanel(panelId) {
+  const panel = document.getElementById(panelId);
+  if (panel) panel.hidden = true;
+}
+async function copyLogText(feedback, source) {
+  await navigator.clipboard.writeText(source.textContent || "");
+  feedback.hidden = false;
+  window.setTimeout(() => { feedback.hidden = true; }, 1200);
+}
 async function fetchJson(url, options = {}, label = "request") {
   let response = null;
   try {
@@ -933,8 +989,8 @@ async function fetchJson(url, options = {}, label = "request") {
   }
 }
 async function startScan(force = false) {
-  tableLoading.hidden = false;
-  tableLoading.textContent = "Loading candidates...";
+  scanPanel.hidden = false;
+  setTableLoading("Loading candidates...");
   const body = new URLSearchParams();
   body.set("csrf_token", csrfToken);
   await fetchJson("/api/scan" + (force ? "?force=1" : ""), {method: "POST", body}, "Start scan").catch(() => null);
@@ -963,7 +1019,6 @@ async function startFastmailPull() {
 async function pollPull() {
   const status = await fetchJson("/api/pull/status", {}, "Fastmail pull status").catch(() => null);
   if (!status) return;
-  pullPanel.hidden = false;
   pullMessage.textContent = status.error ? status.message + ": " + status.error : status.message;
   pullMessage.className = status.state === "error" ? "error" : "";
   pullLog.textContent = (status.logs || []).join("\\n");
@@ -1031,8 +1086,7 @@ async function startExecute(event) {
 async function keepChecked() {
   const selected = [...document.querySelectorAll('input[name="candidate"]:checked')].map((item) => item.value);
   if (!selected.length) {
-    tableLoading.hidden = false;
-    tableLoading.textContent = "No candidates selected to keep.";
+    setTableLoading("No candidates selected to keep.");
     return;
   }
   const body = new URLSearchParams();
@@ -1041,8 +1095,7 @@ async function keepChecked() {
   keepSelected.disabled = true;
   const result = await fetchJson("/api/keep", {method: "POST", body}, "Keep selected senders").catch(() => null);
   if (result) {
-    tableLoading.hidden = false;
-    tableLoading.textContent = "Marked " + (result.kept || 0) + " sender(s) as keep; refreshing table.";
+    setTableLoading("Marked " + (result.kept || 0) + " sender(s) as keep; refreshing table.");
     await loadCandidates();
     tableLoading.hidden = true;
   }
@@ -1082,15 +1135,12 @@ document.getElementById("select-recommended").addEventListener("click", () => se
 document.getElementById("select-all").addEventListener("click", () => setChecks("all"));
 document.getElementById("select-none").addEventListener("click", () => setChecks("none"));
 keepSelected.addEventListener("click", keepChecked);
-copyLogs.addEventListener("click", async () => {
-  await navigator.clipboard.writeText(executeLog.textContent || "");
-  copyLogs.textContent = "Copied";
-  window.setTimeout(() => { copyLogs.textContent = "Copy logs"; }, 1200);
-});
-copyPullLogs.addEventListener("click", async () => {
-  await navigator.clipboard.writeText(pullLog.textContent || "");
-  copyPullLogs.textContent = "Copied";
-  window.setTimeout(() => { copyPullLogs.textContent = "Copy logs"; }, 1200);
+copyLogs.addEventListener("click", () => copyLogText(copyLogsFeedback, executeLog));
+copyPullLogs.addEventListener("click", () => copyLogText(copyPullFeedback, pullLog));
+document.addEventListener("click", (event) => {
+  const button = event.target.closest(".panel-dismiss");
+  if (!button?.dataset.dismiss) return;
+  dismissPanel(button.dataset.dismiss);
 });
 document.querySelector('form[action="/execute"]').addEventListener("submit", startExecute);
 list.addEventListener("click", (event) => {
