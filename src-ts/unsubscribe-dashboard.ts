@@ -29,7 +29,7 @@ const FAVICON_SVG =
   "%3Ccircle cx='49' cy='17' r='8' fill='%23ff7b72'/%3E" +
   "%3C/svg%3E";
 const DASHBOARD_FRONTEND_ITERATION = 1;
-const SCAN_CACHE_VERSION = 2;
+const SCAN_CACHE_VERSION = 3;
 const REASON_PREVIEW_LENGTH = 180;
 
 type EmailRow = {

@@ -292,7 +292,32 @@ def _text_matches_any(text: str, patterns: tuple[str, ...]) -> bool:
 
 
 def _message_unsubscribe_signal(row: dict) -> bool:
-    return bool(row.get("list_unsubscribe") or row.get("body_unsubscribe_links"))
+    http_urls, mailtos = _extract_urls(row.get("list_unsubscribe"))
+    return bool(
+        http_urls or mailtos or _parse_body_unsubscribe_urls(row.get("body_unsubscribe_links"))
+    )
+
+
+def _parse_body_unsubscribe_urls(value) -> list[str]:
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except TypeError:
+        return []
+    except json.JSONDecodeError:
+        return re.findall(r"https?://[^\s\"'<>),\]]+", value)
+    return _collect_urls(parsed)
+
+
+def _collect_urls(value) -> list[str]:
+    if isinstance(value, str):
+        return re.findall(r"https?://[^\s\"'<>),\]]+", value)
+    if isinstance(value, list):
+        return _unique(url for item in value for url in _collect_urls(item))
+    if isinstance(value, dict):
+        return _unique(url for item in value.values() for url in _collect_urls(item))
+    return []
 
 
 def _message_in_spam_folder(row: dict) -> bool:
@@ -859,6 +884,10 @@ def unsubscribe_candidates(
         grouped: dict[str, list[dict]] = defaultdict(list)
         for index, row in enumerate(rows, start=1):
             row_dict = dict(row)
+            if not _message_unsubscribe_signal(row_dict):
+                if progress_callback and (index == len(rows) or index % 100 == 0):
+                    progress_callback("group", index, len(rows), "Grouping email rows by sender")
+                continue
             sender = row_dict["sender"]
             if _safe_sender(sender):
                 if progress_callback and (index == len(rows) or index % 100 == 0):
@@ -896,11 +925,9 @@ def unsubscribe_candidates(
                     rfc8058_post_urls.extend(http_urls)
                 list_http_urls.extend(http_urls)
                 list_mailtos.extend(mailtos)
-                if row.get("body_unsubscribe_links"):
-                    try:
-                        body_unsubscribe_urls.extend(json.loads(row["body_unsubscribe_links"]))
-                    except TypeError, json.JSONDecodeError:
-                        pass
+                body_unsubscribe_urls.extend(
+                    _parse_body_unsubscribe_urls(row.get("body_unsubscribe_links"))
+                )
             candidate = {
                 "key": key,
                 "sender": representative["sender"],

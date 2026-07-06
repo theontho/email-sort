@@ -478,7 +478,8 @@ function messageInSpamFolder(row: EmailRow): boolean {
 }
 
 function messageUnsubscribeSignal(row: EmailRow): boolean {
-  return Boolean(row.list_unsubscribe || row.body_unsubscribe_links);
+  const { httpUrls, mailtos } = extractUrls(row.list_unsubscribe);
+  return httpUrls.length > 0 || mailtos.length > 0 || parseBodyUrls(row.body_unsubscribe_links).length > 0;
 }
 
 function messageProtected(row: EmailRow): boolean {
@@ -590,7 +591,7 @@ export function unsubscribeCandidates(options: CandidateScanOptions = {}): Candi
     const history = latestRequests(db);
     const params = rowLimit === null ? [] : [Number(rowLimit)];
     if (progressCallback) progressCallback("query", 0, rowLimit ?? 0, "Querying unsubscribe-linked emails");
-    const rows = db
+    const rawRows = db
       .prepare(
         `
         SELECT id, source, provider_id, message_id, sender, sender_domain, subject, date, snippet,
@@ -616,6 +617,7 @@ export function unsubscribeCandidates(options: CandidateScanOptions = {}): Candi
         `,
       )
       .all(...params) as EmailRow[];
+    const rows = rawRows.filter(messageUnsubscribeSignal);
     if (progressCallback) progressCallback("group", 0, rows.length, `Grouping ${rows.length} email rows by sender`);
     const groups = new Map<string, EmailRow[]>();
     for (const [index, row] of rows.entries()) {
