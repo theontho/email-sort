@@ -24,6 +24,14 @@ const URL_SAFETY_TIMEOUT_MS = 10_000;
 const FETCH_ATTEMPT_TIMEOUT_MS = 20_000;
 const ACTION_TIMEOUT_MS = 120_000;
 const MAX_ACTION_URLS_PER_METHOD = 3;
+const MAX_REMOTE_RETRY_AFTER_MS = 60_000;
+const RESPONSE_TEXT_SNIPPET_LIMIT = 20_000;
+const FETCH_DEFAULT_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
+  "Accept-Language": "en-US,en;q=0.9",
+};
 
 const CLICK_TEXT = [
   "confirm unsubscribe",
@@ -64,8 +72,21 @@ const SUCCESS_TEXT = [
   "you are opted out",
   "you have opted out",
   "successfully opted out",
+  "successfully opted-out",
+  "you are opted-out",
+  "you have been opted out",
+  "you have been opted-out",
   "preferences updated",
   "preferences have been updated",
+  "email preferences updated",
+  "email preferences have been updated",
+  "subscription preferences updated",
+  "subscription preferences have been updated",
+  "already unsubscribed",
+  "already been unsubscribed",
+  "successfully removed",
+  "been successfully removed",
+  "request has been received",
 ];
 const PROTECTED_CATEGORIES = new Set([
   "Security",
@@ -183,6 +204,13 @@ export type ActionResult = {
 };
 
 type ProgressCallback = (message: string) => void;
+
+type ActionOutcome = {
+  success: boolean;
+  message: string;
+  screenshotPath?: string | null;
+  rateLimited?: boolean;
+};
 
 export type ExecuteResult = {
   key?: string;
@@ -502,11 +530,27 @@ export function applyRequest(candidate: Candidate, request: RequestRow | undefin
   } else if (request.status === "kept") {
     candidate.status = "kept";
     candidate.reason = "marked keep; do not unsubscribe";
+  } else if (retryableRequestFailure(request)) {
+    candidate.status = candidate.base_status;
+    candidate.reason = `previous attempt hit a temporary limit/error; retry allowed: ${request.error_message ?? "unsubscribe was not completed"}`;
   } else {
     candidate.status = "attempted-failed";
     candidate.reason = request.error_message ?? "unsubscribe was already attempted";
   }
   return candidate;
+}
+
+function retryableRequestFailure(request: RequestRow): boolean {
+  const message = `${request.status ?? ""}\n${request.error_message ?? ""}`.toLowerCase();
+  return (
+    message.includes("rate limit") ||
+    message.includes("rate_limited") ||
+    message.includes("http 429") ||
+    message.includes("timed out") ||
+    message.includes("timeout") ||
+    message.includes("browser executable unavailable") ||
+    message.includes("executable doesn't exist")
+  );
 }
 
 export function applyRequestHistory(candidates: Candidate[]): Candidate[] {
@@ -524,10 +568,19 @@ function parseBodyUrls(value: string | null): string[] {
   if (!value) return [];
   try {
     const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) ? unique(parsed) : [];
+    return collectUrls(parsed);
   } catch {
-    return [];
+    return collectUrls(value);
   }
+}
+
+function collectUrls(value: unknown): string[] {
+  if (typeof value === "string") {
+    return unique([...value.matchAll(/https?:\/\/[^\s"'<>),\]]+/gi)].map((match) => match[0].replace(/[.,;:]+$/, "")));
+  }
+  if (Array.isArray(value)) return unique(value.flatMap((item) => collectUrls(item)));
+  if (value && typeof value === "object") return unique(Object.values(value as Record<string, unknown>).flatMap((item) => collectUrls(item)));
+  return [];
 }
 
 export function unsubscribeCandidates(options: CandidateScanOptions = {}): Candidate[] {
@@ -668,8 +721,41 @@ function dedupeActions(actions: Array<[string, string]>): Array<[string, string]
   return deduped;
 }
 
-function representativeUrls(values: Iterable<unknown>): string[] {
-  return unique(values).slice(0, MAX_ACTION_URLS_PER_METHOD);
+export function representativeUrls(values: Iterable<unknown>): string[] {
+  const byFamily = new Map<string, string>();
+  for (const url of unique(values)) {
+    const family = unsubscribeUrlFamily(url);
+    if (!byFamily.has(family)) byFamily.set(family, url);
+  }
+  return [...byFamily.values()].slice(0, MAX_ACTION_URLS_PER_METHOD);
+}
+
+function unsubscribeUrlFamily(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "mailto:") {
+      const recipient = parsed.pathname.toLowerCase();
+      const domain = recipient.includes("@") ? recipient.split("@").at(-1) : recipient;
+      return `mailto:${domain ?? recipient}`;
+    }
+    const path = parsed.pathname
+      .split("/")
+      .map((segment) => (tokenLikeValue(segment) ? ":token" : segment.toLowerCase()))
+      .join("/");
+    const queryKeys = [...parsed.searchParams.keys()].sort().join("&");
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${path}${queryKeys ? `?${queryKeys}` : ""}`;
+  } catch {
+    return url;
+  }
+}
+
+function tokenLikeValue(value: string): boolean {
+  const decoded = decodeURIComponent(value).trim();
+  if (!decoded) return false;
+  if (/^[0-9a-f]{8}-[0-9a-f-]{13,}$/i.test(decoded)) return true;
+  if (/^\d{6,}$/.test(decoded)) return true;
+  if (decoded.length >= 20 && /^[A-Za-z0-9._~+/=-]+$/.test(decoded)) return true;
+  return false;
 }
 
 function countByMethod(actions: Array<[string, string]>): string {
@@ -806,12 +892,39 @@ function redirectInit(init: RequestInit, status: number): RequestInit {
   };
 }
 
+function fetchHeaders(initHeaders: RequestInit["headers"]): Headers {
+  const headers = new Headers(FETCH_DEFAULT_HEADERS);
+  const provided = new Headers(initHeaders);
+  for (const [key, value] of provided) headers.set(key, value);
+  return headers;
+}
+
+function retryAfterMs(value: string | null): number | null {
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_REMOTE_RETRY_AFTER_MS);
+  const dateMs = Date.parse(value);
+  if (!Number.isNaN(dateMs)) return Math.min(Math.max(0, dateMs - Date.now()), MAX_REMOTE_RETRY_AFTER_MS);
+  return null;
+}
+
+async function responseTextSnippet(response: Response): Promise<string> {
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType && !/(text|html|json|xml|javascript|x-www-form-urlencoded)/i.test(contentType)) return "";
+  try {
+    return (await response.text()).slice(0, RESPONSE_TEXT_SNIPPET_LIMIT);
+  } catch {
+    return "";
+  }
+}
+
 async function requestWithBackoff(url: string, init: RequestInit, progress?: ProgressCallback): Promise<Response> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 4; attempt += 1) {
+    let delayMs = 2 ** attempt * 1000 + Math.random() * 250;
     try {
       let currentUrl = url;
-      let currentInit = init;
+      let currentInit: RequestInit = { ...init, headers: fetchHeaders(init.headers) };
       for (let redirectCount = 0; redirectCount <= 10; redirectCount += 1) {
         progress?.(`HTTP attempt ${attempt + 1}/4 ${String(currentInit.method ?? "GET")} ${logUrl(currentUrl)}`);
         const response = await fetch(currentUrl, {
@@ -833,6 +946,7 @@ async function requestWithBackoff(url: string, init: RequestInit, progress?: Pro
         }
         if (![429, 500, 502, 503, 504].includes(response.status)) return response;
         lastError = new Error(`HTTP ${response.status}`);
+        delayMs = retryAfterMs(response.headers.get("retry-after")) ?? delayMs;
         progress?.(`Retryable HTTP ${response.status}; backing off before retry`);
         break;
       }
@@ -841,12 +955,12 @@ async function requestWithBackoff(url: string, init: RequestInit, progress?: Pro
       lastError = error;
       progress?.(`HTTP attempt ${attempt + 1}/4 failed: ${errorMessage(error)}`);
     }
-    await sleep(2 ** attempt * 1000 + Math.random() * 250);
+    await sleep(delayMs);
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-async function safeFetchOutcome(url: string, init: RequestInit, successStatus: (status: number) => boolean, progress?: ProgressCallback): Promise<{ success: boolean; message: string }> {
+async function safeFetchOutcome(url: string, init: RequestInit, successStatus: (status: number) => boolean, progress?: ProgressCallback): Promise<ActionOutcome> {
   progress?.(`Validating URL safety for ${logUrl(url)}`);
   const safe = await safeHttpsUrl(url);
   if (!safe.safe) {
@@ -856,19 +970,25 @@ async function safeFetchOutcome(url: string, init: RequestInit, successStatus: (
   progress?.(`URL safety passed for ${logUrl(url)}`);
   try {
     const response = await requestWithBackoff(url, init, progress);
+    const text = await responseTextSnippet(response);
+    if (text && hasSuccessText(text)) return { success: true, message: `HTTP ${response.status}; unsubscribe success text found` };
+    if (response.status === 429) return { success: false, message: "remote rate limited (HTTP 429)", rateLimited: true };
     return { success: successStatus(response.status), message: `HTTP ${response.status}` };
   } catch (error) {
-    return { success: false, message: errorMessage(error) };
+    const message = errorMessage(error);
+    if (message.includes("HTTP 429")) return { success: false, message: "remote rate limited (HTTP 429)", rateLimited: true };
+    return { success: false, message };
   }
 }
 
-export async function rfc8058Post(url: string, progress?: ProgressCallback): Promise<{ success: boolean; message: string }> {
+export async function rfc8058Post(url: string, progress?: ProgressCallback): Promise<ActionOutcome> {
+  const parsed = new URL(url);
   return safeFetchOutcome(
     url,
     {
       method: "POST",
       body: "List-Unsubscribe=One-Click",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: parsed.origin, Referer: `${parsed.origin}/` },
       redirect: "follow",
     },
     (status) => status < 300,
@@ -876,7 +996,7 @@ export async function rfc8058Post(url: string, progress?: ProgressCallback): Pro
   );
 }
 
-export async function httpGet(url: string, progress?: ProgressCallback): Promise<{ success: boolean; message: string }> {
+export async function httpGet(url: string, progress?: ProgressCallback): Promise<ActionOutcome> {
   return safeFetchOutcome(url, { method: "GET", redirect: "follow" }, (status) => status < 400, progress);
 }
 
@@ -1304,7 +1424,7 @@ export async function processCandidate(candidate: Candidate, options: ProcessCan
       db.close();
     }
 
-    let outcome: { success: boolean; message: string; screenshotPath?: string | null };
+    let outcome: ActionOutcome;
     progress?.(`Starting ${methodLabel(method)} strategy for ${logUrl(url)} (watchdog ${ACTION_TIMEOUT_MS / 1000}s)`);
     try {
       if (method === "rfc8058_post") outcome = await withActionTimeout(rfc8058Post(url, progress), method);
@@ -1326,6 +1446,11 @@ export async function processCandidate(candidate: Candidate, options: ProcessCan
     actionCache?.set(key, actionResult);
     attempts.push(actionResult);
     logAttempt(candidate.sender, url, method, actionResult.status, outcome.screenshotPath ?? null, outcome.message);
+
+    if (outcome.rateLimited) {
+      errors.push(`${method} ${url}: ${outcome.message}`);
+      return { sender: candidate.sender, status: "rate_limited", error: outcome.message, attempts };
+    }
 
     if (method === "rfc8058_post") {
       if (outcome.success) return { sender: candidate.sender, status: "success", method, url, urls: [url], attempts };
