@@ -28,7 +28,7 @@ const FAVICON_SVG =
   "%3Cpath d='M12 20l20 15 20-15' fill='none' stroke='%23e6edf3' stroke-width='5' stroke-linejoin='round'/%3E" +
   "%3Ccircle cx='49' cy='17' r='8' fill='%23ff7b72'/%3E" +
   "%3C/svg%3E";
-const DASHBOARD_FRONTEND_ITERATION = 2;
+const DASHBOARD_FRONTEND_ITERATION = 3;
 const SCAN_CACHE_VERSION = 4;
 const REASON_PREVIEW_LENGTH = 180;
 
@@ -798,7 +798,7 @@ function page(): string {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Email Sort TS Unsubscribe Dashboard</title>
+  <title>Email Unsubscribe Dashboard</title>
   <link rel="icon" type="image/svg+xml" href="${FAVICON_SVG}">
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 2rem; background: #0d1117; color: #e6edf3; }
@@ -814,6 +814,9 @@ function page(): string {
     .status-tag[hidden] { display: none; }
     .server-dot { width: .5rem; height: .5rem; border-radius: 999px; background: currentColor; }
     .toolbar { position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; background: rgba(13,17,23,.96); padding: .75rem 0; z-index: 1; }
+    .filters { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; flex-basis: 100%; }
+    .filters label { display: inline-flex; align-items: center; gap: .25rem; color: #8b949e; font-size: .85rem; }
+    .filters select { max-width: 11rem; background: #0d1117; color: inherit; border: 1px solid #30363d; border-radius: 6px; padding: .28rem .45rem; }
     .status, .execute-panel, .pull-panel, .table-loading { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: .55rem .7rem; margin: .6rem 0; }
     .table-loading[hidden], .execute-panel[hidden], .pull-panel[hidden], .preview-row[hidden] { display: none; }
     .panel-header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: .45rem; }
@@ -868,7 +871,7 @@ function page(): string {
     <section id="server-health" class="status-tag"><span class="server-dot"></span><span id="server-health-message">Server connected.</span></section>
     <section id="frontend-version" class="status-tag stale" hidden><span class="server-dot"></span><span id="frontend-version-message">Frontend stale.</span></section>
   </div>
-  <header><h1>TypeScript Unsubscribe Dashboard</h1><div><button id="pull-fastmail" class="secondary" type="button">Pull new Fastmail emails</button> <button id="refresh" class="secondary" type="button">Refresh scan</button></div></header>
+  <header><h1>Email Unsubscribe Dashboard</h1><div><button id="pull-fastmail" class="secondary" type="button">Pull new Fastmail emails</button> <button id="refresh" class="secondary" type="button">Refresh scan</button></div></header>
   <section id="scan-panel" class="status">
     <div class="panel-header">
       <strong class="panel-title">Scan</strong>
@@ -908,6 +911,13 @@ function page(): string {
       <button id="select-none" class="secondary" type="button">Select none</button>
       <label><input id="show-browser" type="checkbox" checked> Show browser windows</label>
       <span id="candidate-summary">Loading candidates...</span>
+      <div class="filters" aria-label="Candidate filters">
+        <label>Status <select id="filter-status"><option value="">All</option></select></label>
+        <label>Lang <select id="filter-lang"><option value="">All</option></select></label>
+        <label>Categories <select id="filter-categories"><option value="">All</option></select></label>
+        <label>Actions <select id="filter-actions"><option value="">All</option></select></label>
+        <button id="clear-filters" class="secondary small" type="button">Clear filters</button>
+      </div>
     </div>
     <section id="table-loading" class="table-loading" role="status" hidden>
       <div class="panel-header compact"><span id="table-loading-message">Loading candidates...</span><button class="secondary small icon-button panel-dismiss" type="button" data-dismiss="table-loading" aria-label="Dismiss table status" title="Dismiss">x</button></div>
@@ -925,6 +935,11 @@ const count = document.getElementById("scan-count");
 const scanPanel = document.getElementById("scan-panel");
 const list = document.getElementById("candidate-list");
 const summary = document.getElementById("candidate-summary");
+const filterStatus = document.getElementById("filter-status");
+const filterLang = document.getElementById("filter-lang");
+const filterCategories = document.getElementById("filter-categories");
+const filterActions = document.getElementById("filter-actions");
+const clearFilters = document.getElementById("clear-filters");
 const tableLoading = document.getElementById("table-loading");
 const tableLoadingMessage = document.getElementById("table-loading-message");
 const executePanel = document.getElementById("execute-panel");
@@ -957,6 +972,7 @@ const dashboardFrontendIteration = ${JSON.stringify(DASHBOARD_FRONTEND_ITERATION
 let polling = null;
 let executePolling = null;
 let pullPolling = null;
+let candidateCounts = { selected: 0, total: 0 };
 function setServerHealth(online, text) {
   serverHealth.className = "status-tag" + (online ? "" : " offline");
   serverHealthMessage.textContent = text || (online ? "Server connected." : "Server offline or restarting.");
@@ -1051,8 +1067,70 @@ async function loadCandidates() {
   const data = await fetchJson("/api/candidates", {}, "Load candidates").catch(() => null);
   if (!data) return;
   list.innerHTML = data.html || "<p>No unsubscribe candidates found.</p>";
+  candidateCounts = { selected: data.selected_count || 0, total: data.total_count || 0 };
   initializeSortableTables();
-  summary.textContent = data.selected_count + " preselected of " + data.total_count + " candidates";
+  populateFilters();
+  applyFilters();
+}
+function splitFilterValues(value) {
+  return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
+}
+function rowValues(row, column) {
+  return splitFilterValues(row.children[column]?.dataset.sortValue ?? row.children[column]?.textContent ?? "");
+}
+function collectFilterOptions(column) {
+  const values = new Set();
+  for (const row of list.querySelectorAll(".candidate-row")) {
+    const rowValuesForColumn = column === "status" ? [row.dataset.status || ""] : rowValues(row, column);
+    for (const value of rowValuesForColumn) if (value) values.add(value);
+  }
+  return [...values].sort((a, b) => a.localeCompare(b, undefined, {numeric: true, sensitivity: "base"}));
+}
+function fillFilterOptions(select, values) {
+  const selected = select.value;
+  select.textContent = "";
+  const all = document.createElement("option");
+  all.value = "";
+  all.textContent = "All";
+  select.append(all);
+  for (const value of values) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value;
+    select.append(option);
+  }
+  select.value = values.includes(selected) ? selected : "";
+}
+function populateFilters() {
+  fillFilterOptions(filterStatus, collectFilterOptions("status"));
+  fillFilterOptions(filterLang, collectFilterOptions(7));
+  fillFilterOptions(filterCategories, collectFilterOptions(5));
+  fillFilterOptions(filterActions, collectFilterOptions(6));
+}
+function rowMatchesFilters(row) {
+  if (filterStatus.value && row.dataset.status !== filterStatus.value) return false;
+  if (filterLang.value && !rowValues(row, 7).includes(filterLang.value)) return false;
+  if (filterCategories.value && !rowValues(row, 5).includes(filterCategories.value)) return false;
+  if (filterActions.value && !rowValues(row, 6).includes(filterActions.value)) return false;
+  return true;
+}
+function updateCandidateSummary(filteredCount) {
+  const selectedVisible = [...list.querySelectorAll(".candidate-row")]
+    .filter((row) => !row.hidden)
+    .filter((row) => row.querySelector('input[name="candidate"]')?.checked).length;
+  const filterText = filteredCount === candidateCounts.total ? "" : " (" + filteredCount + " shown)";
+  summary.textContent = selectedVisible + " selected of " + candidateCounts.total + " candidates" + filterText;
+}
+function applyFilters() {
+  let shown = 0;
+  for (const row of list.querySelectorAll(".candidate-row")) {
+    const matches = rowMatchesFilters(row);
+    row.hidden = !matches;
+    if (matches) shown += 1;
+    const preview = row.nextElementSibling?.classList.contains("preview-row") ? row.nextElementSibling : null;
+    if (preview && !matches) preview.hidden = true;
+  }
+  updateCandidateSummary(shown);
 }
 function sortValue(row, column, type) {
   const value = row.children[column]?.dataset.sortValue ?? row.children[column]?.textContent ?? "";
@@ -1098,14 +1176,22 @@ function initializeSortableTables() {
 }
 function setChecks(mode) {
   for (const row of document.querySelectorAll(".candidate-row")) {
+    if (row.hidden && mode !== "none") continue;
     const checkbox = row.querySelector('input[name="candidate"]');
     if (!checkbox) continue;
     checkbox.checked = mode === "all" || (mode === "recommended" && row.dataset.status === "recommended");
   }
+  applyFilters();
+}
+function selectedVisibleCandidateKeys() {
+  return [...document.querySelectorAll(".candidate-row")]
+    .filter((row) => !row.hidden)
+    .map((row) => row.querySelector('input[name="candidate"]:checked')?.value)
+    .filter(Boolean);
 }
 async function startExecute(event) {
   event.preventDefault();
-  const selected = [...document.querySelectorAll('input[name="candidate"]:checked')].map((item) => item.value);
+  const selected = selectedVisibleCandidateKeys();
   executePanel.hidden = false;
   executeLog.textContent = "";
   if (!selected.length) { executeMessage.textContent = "No candidates selected."; return; }
@@ -1136,7 +1222,7 @@ async function startExecute(event) {
   await pollExecute();
 }
 async function keepChecked() {
-  const selected = [...document.querySelectorAll('input[name="candidate"]:checked')].map((item) => item.value);
+  const selected = selectedVisibleCandidateKeys();
   if (!selected.length) {
     setTableLoading("No candidates selected to keep.");
     return;
@@ -1186,6 +1272,13 @@ pullFastmail.addEventListener("click", startFastmailPull);
 document.getElementById("select-recommended").addEventListener("click", () => setChecks("recommended"));
 document.getElementById("select-all").addEventListener("click", () => setChecks("all"));
 document.getElementById("select-none").addEventListener("click", () => setChecks("none"));
+for (const control of [filterStatus, filterLang, filterCategories, filterActions]) {
+  control.addEventListener("change", applyFilters);
+}
+clearFilters.addEventListener("click", () => {
+  for (const control of [filterStatus, filterLang, filterCategories, filterActions]) control.value = "";
+  applyFilters();
+});
 keepSelected.addEventListener("click", keepChecked);
 copyLogs.addEventListener("click", () => copyLogText(copyLogsFeedback, executeLog));
 copyPullLogs.addEventListener("click", () => copyLogText(copyPullFeedback, pullLog));
@@ -1233,6 +1326,7 @@ list.addEventListener("click", (event) => {
   const checkbox = event.target.closest(".candidate-row")?.querySelector('input[name="candidate"]');
   if (!checkbox || checkbox.disabled) return;
   checkbox.checked = !checkbox.checked;
+  applyFilters();
 });
 emailModalClose.addEventListener("click", () => { emailModal.hidden = true; });
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") emailModal.hidden = true; });
