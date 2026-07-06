@@ -15,8 +15,8 @@ import {
 } from "./unsubscribe-agent.js";
 
 const EMAIL_TABLE = "emails";
-const SCAN_ROW_LIMIT = 2500;
-const SCAN_CANDIDATE_LIMIT = 250;
+const SCAN_ROW_LIMIT = null;
+const SCAN_CANDIDATE_LIMIT = null;
 const HOST = process.env.EMAIL_SORT_TS_HOST ?? "127.0.0.1";
 const PORT = Number(process.env.EMAIL_SORT_TS_PORT ?? "8766");
 const CSRF_TOKEN = randomBytes(32).toString("base64url");
@@ -28,8 +28,8 @@ const FAVICON_SVG =
   "%3Cpath d='M12 20l20 15 20-15' fill='none' stroke='%23e6edf3' stroke-width='5' stroke-linejoin='round'/%3E" +
   "%3Ccircle cx='49' cy='17' r='8' fill='%23ff7b72'/%3E" +
   "%3C/svg%3E";
-const DASHBOARD_FRONTEND_ITERATION = 1;
-const SCAN_CACHE_VERSION = 3;
+const DASHBOARD_FRONTEND_ITERATION = 2;
+const SCAN_CACHE_VERSION = 4;
 const REASON_PREVIEW_LENGTH = 180;
 
 type EmailRow = {
@@ -371,7 +371,7 @@ function startScan(force = false): ScanState {
     }
   }
   scanRunning = true;
-  scanState = { ...scanState, state: "scanning", phase: "query", processed: 0, total: SCAN_ROW_LIMIT, message: "Starting TypeScript candidate scan", error: null };
+  scanState = { ...scanState, state: "scanning", phase: "query", processed: 0, total: SCAN_ROW_LIMIT ?? 0, message: "Starting TypeScript candidate scan", error: null };
   const worker = new Worker(new URL(import.meta.url), { workerData: { task: "scan-candidates" } });
   worker.on("message", (messageData: { candidates?: Candidate[]; error?: string }) => {
     if (messageData.error) {
@@ -729,6 +729,8 @@ function candidateRow(candidate: Candidate): string {
   const checked = candidate.selected ? " checked" : "";
   const disabled = candidate.status === "unsubscribed" ? " disabled" : "";
   const rowId = candidate.key.replace(/[^A-Za-z0-9_-]/g, "_");
+  const senderText = `${candidate.sender} ${candidate.sender_domain}`;
+  const marketingRatio = candidate.message_count ? candidate.unwanted_count / candidate.message_count : 0;
   const examples = candidate.examples
     .map(
       (example) => `
@@ -745,18 +747,19 @@ function candidateRow(candidate: Candidate): string {
   return `
     <tr class="candidate-row" data-selected-default="${candidate.selected}" data-status="${escapeHtml(candidate.status)}">
       <td><input type="checkbox" name="candidate" value="${escapeHtml(candidate.key)}"${checked}${disabled}></td>
-      <td><span class="badge ${escapeHtml(candidate.status)}">${escapeHtml(candidate.status)}</span></td>
-      <td><strong>${sourceMarkerHtml(candidate.sources)}${escapeHtml(candidate.sender)}</strong><div class="muted">${escapeHtml(candidate.sender_domain)}</div></td>
-      <td class="num">${candidate.unwanted_count}/${candidate.message_count}</td>
-      <td class="num">${candidate.protected_count}</td>
-      <td>${escapeHtml(candidate.categories)}</td>
-      <td>${escapeHtml(candidate.actions)}</td>
-      <td>${escapeHtml(candidate.languages)}</td>
-      <td>${escapeHtml(candidate.latest_subject)}</td>
-      <td class="reason-cell">${reasonHtml(candidate)}</td>
+      <td data-sort-value="${escapeHtml(candidate.status)}"><span class="badge ${escapeHtml(candidate.status)}">${escapeHtml(candidate.status)}</span></td>
+      <td data-sort-value="${escapeHtml(senderText)}"><strong>${sourceMarkerHtml(candidate.sources)}${escapeHtml(candidate.sender)}</strong><div class="muted">${escapeHtml(candidate.sender_domain)}</div></td>
+      <td class="num" data-sort-value="${marketingRatio}">${candidate.unwanted_count}/${candidate.message_count}</td>
+      <td class="num" data-sort-value="${candidate.protected_count}">${candidate.protected_count}</td>
+      <td data-sort-value="${escapeHtml(candidate.categories)}">${escapeHtml(candidate.categories)}</td>
+      <td data-sort-value="${escapeHtml(candidate.actions)}">${escapeHtml(candidate.actions)}</td>
+      <td data-sort-value="${escapeHtml(candidate.languages)}">${escapeHtml(candidate.languages)}</td>
+      <td data-sort-value="${escapeHtml(candidate.latest_date)}">${escapeHtml(candidate.latest_date)}</td>
+      <td data-sort-value="${escapeHtml(candidate.latest_subject)}">${escapeHtml(candidate.latest_subject)}</td>
+      <td class="reason-cell" data-sort-value="${escapeHtml(candidate.reason)}">${reasonHtml(candidate)}</td>
       <td><button class="secondary small preview-toggle" type="button" data-target="${rowId}">Preview</button></td>
     </tr>
-    <tr id="${rowId}" class="preview-row" hidden><td colspan="11"><div class="preview-grid">${examples || "<p>No previews.</p>"}</div></td></tr>
+    <tr id="${rowId}" class="preview-row" hidden><td colspan="12"><div class="preview-grid">${examples || "<p>No previews.</p>"}</div></td></tr>
   `;
 }
 
@@ -769,10 +772,11 @@ function sourceMarkerHtml(source: string): string {
 
 function candidateTable(candidates: Candidate[]): string {
   if (!candidates.length) return "<p>No unsubscribe candidates found.</p>";
+  const sorted = [...candidates].sort((a, b) => b.latest_date.localeCompare(a.latest_date));
   return `
     <table class="candidate-table">
-      <thead><tr><th></th><th>Status</th><th>Sender</th><th>Marketing</th><th>Protected</th><th>Categories</th><th>Actions</th><th>Lang</th><th>Latest subject</th><th>Reason</th><th>Preview</th></tr></thead>
-      <tbody>${candidates.map(candidateRow).join("")}</tbody>
+      <thead><tr><th></th><th><button class="sort-header" type="button" data-sort-column="1" data-sort-type="text">Status</button></th><th><button class="sort-header" type="button" data-sort-column="2" data-sort-type="text">Sender</button></th><th><button class="sort-header" type="button" data-sort-column="3" data-sort-type="number">Marketing</button></th><th><button class="sort-header" type="button" data-sort-column="4" data-sort-type="number">Protected</button></th><th><button class="sort-header" type="button" data-sort-column="5" data-sort-type="text">Categories</button></th><th><button class="sort-header" type="button" data-sort-column="6" data-sort-type="text">Actions</button></th><th><button class="sort-header" type="button" data-sort-column="7" data-sort-type="text">Lang</button></th><th><button class="sort-header sorted desc" type="button" data-sort-column="8" data-sort-type="date" data-sort-direction="desc">Latest date</button></th><th><button class="sort-header" type="button" data-sort-column="9" data-sort-type="text">Latest subject</button></th><th><button class="sort-header" type="button" data-sort-column="10" data-sort-type="text">Reason</button></th><th>Preview</th></tr></thead>
+      <tbody>${sorted.map(candidateRow).join("")}</tbody>
     </table>
   `;
 }
@@ -825,6 +829,10 @@ function page(): string {
     .execute-log { max-height: 18rem; overflow: auto; background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: .75rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; white-space: pre-wrap; }
     .candidate-table { width: 100%; border-collapse: collapse; font-size: .88rem; table-layout: fixed; }
     .candidate-table th, .candidate-table td { border-bottom: 1px solid #30363d; padding: .45rem .5rem; vertical-align: top; }
+    .sort-header { display: inline-flex; align-items: center; gap: .25rem; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-weight: 700; cursor: pointer; text-align: left; }
+    .sort-header::after { content: "-"; color: #8b949e; font-size: .72rem; }
+    .sort-header.sorted.asc::after { content: "^"; color: #aff5b4; }
+    .sort-header.sorted.desc::after { content: "v"; color: #aff5b4; }
     .candidate-row:hover { background: #161b22; }
     .badge { border-radius: 999px; padding: .2rem .55rem; font-size: .8rem; text-transform: uppercase; background: #6e7681; }
     .recommended, .success, .unsubscribed { background: #1f6f43; }
@@ -1036,13 +1044,57 @@ async function pollStatus() {
   message.textContent = status.error ? status.message + ": " + status.error : status.message;
   message.className = status.error ? "error" : "";
   if (status.total > 0) { progress.max = status.total; progress.value = status.processed; count.textContent = status.phase + ": " + status.processed + "/" + status.total; }
+  else { progress.removeAttribute("max"); count.textContent = status.phase; }
   if (status.state === "complete") { clearInterval(polling); polling = null; await loadCandidates(); tableLoading.hidden = true; }
 }
 async function loadCandidates() {
   const data = await fetchJson("/api/candidates", {}, "Load candidates").catch(() => null);
   if (!data) return;
   list.innerHTML = data.html || "<p>No unsubscribe candidates found.</p>";
+  initializeSortableTables();
   summary.textContent = data.selected_count + " preselected of " + data.total_count + " candidates";
+}
+function sortValue(row, column, type) {
+  const value = row.children[column]?.dataset.sortValue ?? row.children[column]?.textContent ?? "";
+  if (type === "number") return Number(value) || 0;
+  if (type === "date") return Date.parse(value) || 0;
+  return value.trim().toLowerCase();
+}
+function compareSortValues(left, right, type) {
+  if (type === "number" || type === "date") return left - right;
+  return String(left).localeCompare(String(right), undefined, {numeric: true, sensitivity: "base"});
+}
+function sortCandidateTable(button) {
+  const table = button.closest(".candidate-table");
+  const tbody = table?.querySelector("tbody");
+  if (!table || !tbody) return;
+  const column = Number(button.dataset.sortColumn);
+  const type = button.dataset.sortType || "text";
+  const currentDirection = button.dataset.sortDirection;
+  const direction = currentDirection === "asc" ? "desc" : "asc";
+  for (const header of table.querySelectorAll(".sort-header")) {
+    header.classList.remove("sorted", "asc", "desc");
+    delete header.dataset.sortDirection;
+  }
+  button.dataset.sortDirection = direction;
+  button.classList.add("sorted", direction);
+  const pairs = [...tbody.querySelectorAll(".candidate-row")].map((row) => ({
+    row,
+    preview: row.nextElementSibling?.classList.contains("preview-row") ? row.nextElementSibling : null,
+  }));
+  pairs.sort((a, b) => {
+    const compared = compareSortValues(sortValue(a.row, column, type), sortValue(b.row, column, type), type);
+    return direction === "asc" ? compared : -compared;
+  });
+  for (const pair of pairs) {
+    tbody.append(pair.row);
+    if (pair.preview) tbody.append(pair.preview);
+  }
+}
+function initializeSortableTables() {
+  for (const button of list.querySelectorAll(".sort-header")) {
+    button.addEventListener("click", () => sortCandidateTable(button));
+  }
 }
 function setChecks(mode) {
   for (const row of document.querySelectorAll(".candidate-row")) {
